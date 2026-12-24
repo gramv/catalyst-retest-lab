@@ -59,7 +59,16 @@ The spec leaves these open or silent. They are choices, not tested results.
 | Hourly work | Starts five minutes past the hour, so that the hour's candles are published. It still trades at the hour's opening price, which was fixed before the decision could use anything later |
 | Unlock files | Each coin is downloaded again when its last readable copy is seven days old, and a failed one the next morning. Insiders listed without dates make a coin "unknown" (Hyperliquid today) |
 | Unlock window | Opens at 00:00 UTC, seven days before the unlock's UTC day |
-| Price at or below the exit | Never bought: the idea is already proven wrong |
+| Price at or below the exit | Never bought: the idea is already proven wrong. One hourly price there, before the idea was bought, ends it, even if the price comes back |
+| Buying later in the day | An approval lasts until the next 07:00 run. Every hour, all gates are checked again with that hour's price, and the idea is bought in the first hour in which all of them pass. So a full book, a pause or an hour without a price delays a purchase and does not end it. The approval ends early once the idea's own plan has ended (`follow()` says it was never bought, sold or over) |
+| Money and result can differ | The result of an idea is always that of its first plan: the first hour with a price worth paying. The money trade may start later, or close early. Both are shown |
+| Release days | An idea written on the day of an inflation release or Federal Reserve decision is not bought after midnight either: it was written before the news |
+| Back after an outage | Sales happen at the price at the start of the running hour, like every other trade |
+| The loop's first day | The New York date it was started on. Started before 07:00, it waits for 07:00 and nothing counts as missed |
+| A difference found by the separate check | Told once, on the day it is found. That day is not complete. It does not spoil the nine days after it |
+| Clean days for the experiments | `reviews.first_clean_day`: ten complete days in a row, at least nine untouched. The ten-day test asks for more and can pass later |
+| Time for one AI call | News 15 minutes, everything else 30. Then it is given up, counted at what was set aside for it, and may be tried again |
+| A coin Coinbase no longer lists | Has no candles and no price. The other coins go on. A trade in it stays open and the page says so every day |
 | Missing facts | Only what a gate or a size uses can block: this hour's price, 90-day volatility, 30-day volume, the Bitcoin reading, unlock status and calendar |
 | Steady part's 15% | Its fall from its best point, as a share of the account's value at that best point |
 | Lessons review | A pass also needs a higher score with lessons than without |
@@ -199,7 +208,7 @@ Every module that writes or reads a record uses these fields. Prices and dollars
 | `LOOP_WAIT_MET` | `idea_id`, `day` (the loop day it was met in), `waits: [{"kind", "value"}]` |
 | `LOOP_FOLLOWED` | `idea_id`, `coin`, `kind`, `status`, `bought_at`, `bought_price`, `closed_at`, `closed_price`, `result` (null when it does not count) |
 | `LOOP_FILL` | the fields of `Fill`; `part` is `steady` or `ideas`; `reason` is plain English |
-| `LOOP_HOUR` | `hour`, `problems: [text]`, and after that hour's trades: `value`, `steady_gain`, `ideas_gain` (each `Book.gain` since the very start; text, or null when a price is missing) |
+| `LOOP_HOUR` | `hour`, `problems: [text]`, `waiting: {idea id: text}`, `no_price: [coin]`, `no_candle: [coin]`, and after that hour's trades: `value`, `steady_gain`, `ideas_gain` (each `Book.gain` since the very start; text, or null when a price is missing) |
 | `LOOP_LIMIT` | `level` (2 or 3), `loss`, `at` |
 | `LOOP_LESSON` | the fields of `Lesson`, `renews: lesson_id or null` |
 | `LOOP_LESSON_END` | `lesson_id`, `day`, `result`: `renew` or `drop`, `right`, `graded` |
@@ -213,7 +222,7 @@ Every module that writes or reads a record uses these fields. Prices and dollars
 | `LOOP_ANSWER` | `ask_id`, `yes: bool` |
 | `LOOP_MISSED` | `step`, `reason` |
 | `LOOP_TOUCHED` | `by` |
-| `LOOP_RECHECK` | `differences: [text]` |
+| `LOOP_RECHECK` | `differences: [text]`, without those that a `LOOP_RECHECK` of the ten days before already holds |
 | `LOOP_DONE` | `day`, `started_by`: `timer` or `person`, `missed: [step]`, `complete: bool` |
 
 A **version** is `version_id(seat settings, PROMPTS[seat])`: one per seat, for everything that seat is told. A new model, effort or instruction makes a new one.
@@ -399,7 +408,7 @@ def test_the_key_never_appears_in_an_error_or_a_record(): ...
 **Interfaces:**
 - Consumes: Tasks 1 and 2 (`Market`, facts sheet), `book.side_cost`.
 - Produces, `gates.py`: `expected_gain(chance, price, target, exit_price) -> float`; `idea_dollars(value, price, exit_price, cost_rate, grown: bool) -> Decimal`; `GateInputs(now, price, facts, verdicts: dict[str, Verdict], judges_passed: bool, open_coins: frozenset[str], paused: str | None, day_limit: bool)`; `check_gates(idea, inputs) -> list[Gate]`, always the same names in the same order: `both_judges`, `judges_tested`, `followed_only` (BTC and ETH), `price`, `worth_it`, `market`, `unlock`, `calendar`, `room`, `not_paused`, `day_limit`, `facts_complete`.
-- Produces, `follow.py`: `follow(idea, decided_at, hours: list[HourBar], cost_rate, now) -> Followed`. It buys at the first hour after `decided_at` whose open is at or below `entry_max`, up to but not including the next morning's 07:00 run. From the hour it bought: if a candle's low reaches the exit, it sells at the lower of that candle's open and the exit price; else if the high reaches the target, at the target; the exit is checked first. At `hold_days` it sells at the first open at or after that time, or is `UNKNOWN` if there is none within 24 hours. `result = (sold × (1 − cost) − bought × (1 + cost)) / (bought − exit_price)`.
+- Produces, `follow.py`: `follow(idea, decided_at, hours: list[HourBar], cost_rate, now) -> Followed`. It buys at the first hour after `decided_at` whose open is at or below `entry_max` and above the exit price, up to but not including the next morning's 07:00 run. An open at or below the exit price before that is `NEVER_BOUGHT` at once. From the hour it bought: if a candle's low reaches the exit, it sells at the lower of that candle's open and the exit price; else if the high reaches the target, at the target; the exit is checked first. At `hold_days` it sells at the first open at or after that time, or is `UNKNOWN` if there is none within 24 hours. `result = (sold × (1 − cost) − bought × (1 + cost)) / (bought − exit_price)`.
 
 - [ ] **Step 1: Failing tests**
 
@@ -598,22 +607,24 @@ def test_a_replacement_starts_with_and_without_lessons_at_day_zero(): ...
 - When both judges said "wait", the wait is met once both have come true, each within its own seven days.
 - A loss that cannot be worked out (a held coin without any price in 24 hours) means that nothing is bought that hour. It never sells anything by itself.
 - The one-day limits compare the account now with the latest `LOOP_VALUE`. A `LOOP_LIMIT` counts until a newer `LOOP_VALUE` exists. At 3% every open idea is sold, never the steady part.
-- An idea is bought at the first hour after its `LOOP_DECISION` was written (`fund`), before the next 07:00, when every gate passes with that hour's price. Best expected gain first. Its size follows the account's value at `H`; not enough cash means no buy, with the reason recorded.
+- An idea is bought at the first hour after its `LOOP_DECISION` was written (`fund`), before the next 07:00, when every gate passes with that hour's price, as long as `follow()` says `NOT_YET` or `OPEN`. It is bought once: an idea with any fill is never bought again. Best expected gain first. Its size follows the account's value at `H`; not enough cash means no buy that hour. Its exit and target are the memo's, and its holding time counts from its own purchase.
+- `waiting` holds every approved idea that was not bought in this hour and may still be, with the reason in plain words. When an approval ends without a purchase, `problems` says so once, with the last reason.
+- `no_price` lists the coins the hour needed that had no candle for `H` yet. `no_candle` lists those whose finished candle of the hour before was not there. The separate check reads these two lists, never the texts.
 - Costs come from the coin's 30-day volume on the latest sheet. A followed idea keeps the costs of the sheet of its own day, so that its result never changes.
 - Every decided idea is followed with `follow()` from the time of its `LOOP_DECISION`, funded or not, judged or not, Bitcoin and Ether included. The result is recorded once it is final, `NEVER_BOUGHT` one hour later than `follow()` first says it.
 
 **The morning** (`.morning()`, called every minute, does whatever is due and not done)
-- `D = loop_day(now)`. Every earlier day since `LOOP_START` without a `LOOP_DONE` is closed first, oldest first: whatever was due and is not done is recorded as `LOOP_MISSED`, then `LOOP_DONE` by the rule below. Nothing of an earlier day is done late, except grades and prices, which come from finished candles.
+- `D = loop_day(now)`. Every earlier day since the loop's first day (`days.first_day(started_at)`) without a `LOOP_DONE` is closed first, oldest first: whatever was due and is not done is recorded as `LOOP_MISSED`, then `LOOP_DONE` by the rule below. Nothing of an earlier day is done late, except grades and prices, which come from finished candles.
 - Steps in this order. A step that waits for its time or for another try does not hold up later steps, except where it says "needs".
 
 | Step | When | Rule |
 |---|---|---|
 | `facts` | from 07:05 | Notes the seat versions and lets reviews open requests, downloads the unlock files that are due, builds the sheet. Coinbase down: tried again every minute |
 | `value` | needs facts | `account()` at the same hour |
-| `news` | needs facts, before 08:00 | A failure never stops the forecasts |
+| `news` | needs facts, before 08:00 | A failure never stops the forecasts. From 07:35 the forecasts go first and both go without it |
 | `forecast:<arm>` | needs facts, before 08:00 | Waits for news until `NEWS_WAIT_MINUTES` past 07:00. The clock is read again just before the write: 08:00 or later means missed, never filled in |
 | `steady` | needs facts, from 08:00 | `trade_steady` |
-| `memo` | needs facts, from 08:00 | Only when `memo_reasons` gives one, or a memo day was missed the day before. If that day has no sheet, only its weekday is known |
+| `memo` | needs facts, from 08:05, after the steady part's turn | Only when `memo_reasons` gives one, or a memo day was missed the day before. If that day has no sheet, only its weekday is known |
 | `judges` | needs memo | Packet first, then each judge that is set up. Never one judge's answer in the other's request |
 | `decision` | needs judges | One `LOOP_DECISION` per idea. A judge that is missing, not approved or out of tries has no answer, and the idea is `not_judged` |
 | `prices` | from 09:05 | The 08:00 prices of `D`, from the finished candle |
@@ -689,6 +700,7 @@ def test_the_page_says_why_the_money_is_in_cash(): ...
 
 **Interfaces:**
 - Produces: `recheck(store, market, day) -> list[str]` (differences in plain English, empty when all agree; what was graded or closed in the ten days up to `day`) and `acceptance(store, now) -> dict` with one entry per line of §10 step 1 (`ok`, `text`) and `first_clean_day`.
+- `acceptance` also names an idea that was decided on without both judges' answers on record, unless its decision is `not_judged`.
 - `recheck` reads only `store.all(kind)` and prices, imports nothing from `grading`, `follow`, `gates`, `skill_test`, `book`, `trader` or `reviews`, and is written from the spec and the record table by someone who has not read them. It recomputes forecast grades, idea results and the account value.
 - In a real run `acceptance` also checks that the ledger's own time for each forecast is before 08:00 New York and within 60 seconds of the stored time.
 
@@ -710,10 +722,11 @@ def test_recheck_does_not_borrow_the_code_it_checks(): ...   # ast scan of impor
 **Files:** Create `loop/cli.py`, `docs/LEARNING-LOOP.md`. Modify `src/catalyst_lab/cli.py` (a `loop` branch like `history-test`), `src/catalyst_lab/cloud_entry.py` (components `loop` and `parked`), `src/catalyst_lab/cloud_runtime.py` and `cloud_config.py` (the ops service while the old engine is parked), `.railway/railway.ts`, `README.md` (a short pointer). Test: `tests/test_loop_cli.py`, plus the existing cloud tests.
 
 **The commands** (`catalyst-lab loop ...`, private settings from the environment)
-- `serve`: checks the settings, refuses any broker key or old engine secret by name, checks that the ledger is there and new enough, holds `store.alone()` (a second one stops with a clear message), refuses a ledger that a rehearsal started, then runs the hours thread, the morning thread and the page. Each thread wakes every minute. An error in one is logged by its short name, shown on the page and tried again; it never stops the other one. A stop signal lets a running write finish.
+- `serve`: checks the settings, refuses any broker key or old engine secret by name, checks that the ledger is there and new enough, compares its clock with the ledger's (`SELECT now()`) and stops if they are more than two minutes apart, holds `store.alone()` (a second one stops with a clear message), refuses a ledger that a rehearsal started, then runs the hours thread, the morning thread and the page. Each thread wakes every minute. An error in one is logged by its short name, shown on the page and tried again; it never stops the other one. A stop signal lets a running write finish.
 - `tick`: one pass of the hour and the morning, counted as touched by a person. Refused while `serve` runs.
 - `status`: today's steps in plain words. `acceptance`: the ten-day test. `recheck`: the separate calculation for the last ten days. These three only read.
-- `rehearse --days N [--start YYYY-MM-DD]`: the whole loop in memory, with real past prices, a clock that jumps from one due minute to the next and made-up AI answers. It prints what happened each day and says "rehearsal, made-up answers" on every line of its summary. `--page` serves the page from it afterwards, labelled as a rehearsal. It never touches a ledger.
+- `rehearse --days N [--start YYYY-MM-DD]`: the whole loop in memory, with real past prices, a clock that jumps from one due minute to the next and made-up AI answers. It prints what happened each day and says "rehearsal, made-up answers" on every line of its summary. `--page` serves the page from it afterwards, labelled as a rehearsal. It never touches a ledger. Both judges start as if they had passed the mistake test, so that ideas get paper money and the whole path is used; the summary says so.
+- `python -m catalyst_lab.loop.cli serve --host 0.0.0.0 --port 8080` works as well: the cloud image starts it that way.
 - No command can answer a request to the owner.
 - The Anthropic client is made here, only when a seat in the settings needs it and `ANTHROPIC_API_KEY` is set: `max_retries=0` and a timeout of ten minutes. Without a key the seat is "not set up" and everything else runs.
 
