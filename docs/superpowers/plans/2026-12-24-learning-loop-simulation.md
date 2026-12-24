@@ -67,8 +67,10 @@ The spec leaves these open or silent. They are choices, not tested results.
 | The loop's first day | The New York date it was started on. Started before 07:00, it waits for 07:00 and nothing counts as missed |
 | A difference found by the separate check | Told once, on the day it is found. That day is not complete. It does not spoil the nine days after it |
 | Clean days for the experiments | `reviews.first_clean_day`: ten complete days in a row, at least nine untouched. The ten-day test asks for more and can pass later |
-| Time for one AI call | News 15 minutes, everything else 30. Then it is given up, counted at what was set aside for it, and may be tried again |
-| A coin Coinbase no longer lists | Has no candles and no price. The other coins go on. A trade in it stays open and the page says so every day |
+| Time for one AI call | News 15 minutes, everything else 30. Then it is given up, counted at what was set aside for it, and may be tried again. A connection that falls fully silent is given up after five minutes of silence |
+| A coin Coinbase no longer lists | Has no candles and no price. The other coins go on. While an idea's coin has no price, the account's value is unknown after a day and nothing new is bought. After seven days without a price, while Bitcoin has one, the trade is closed at a price of zero: the account counts it as lost, its place is free, and the page says so. The steady part's coins are never written off |
+| A late candle | An hour that had a price when it was checked must get a candle. A result waits for it, at most 24 hours, and only if it could still change the end. An hour without a price is not waited for |
+| No candle of a coin is left | An unfinished idea in it becomes `UNKNOWN` with `bought_at` null, a day after its approval ended |
 | Missing facts | Only what a gate or a size uses can block: this hour's price, 90-day volatility, 30-day volume, the Bitcoin reading, unlock status and calendar |
 | Steady part's 15% | Its fall from its best point, as a share of the account's value at that best point |
 | Lessons review | A pass also needs a higher score with lessons than without |
@@ -81,7 +83,9 @@ The spec leaves these open or silent. They are choices, not tested results.
 | A judge without a usable practice answer | On a changed memo a miss, on a clean one a false alarm. A failed connection is neither: another day tries again |
 | The old version after a change | Only the lessons takeover runs the old scanner for 28 days. A replaced AI model is no longer in the settings, so it cannot be called |
 | When the scanner fails | The page says that a replacement is needed. The request opens once the settings hold one |
-| Growing after a yes | Idea size doubles (5% each, 0.5% at risk). Still three open |
+| Growing after a yes | Idea size doubles (5% each, 0.5% at risk). Still three open. The yes belongs to the scanner in charge: a new version, or the scanner with lessons when it takes over, starts at the normal size and needs its own test and its own yes |
+| Prices of the AI's cache | Left out of the settings, reading costs a tenth of the input price and writing 1.25 times as much for Claude. For any other company the guess is a high one |
+| The two judges' companies | The settings refuse a lead judge from the scanner's company |
 
 **Not in this plan:** the Alpaca paper account (step 2), the second company's AI connection (written when the owner picks one; until then that judge is shown as "not set up" and no idea gets paper money), and writing a new improved scanner version (first possible after day 28).
 
@@ -621,22 +625,22 @@ def test_a_replacement_starts_with_and_without_lessons_at_day_zero(): ...
 |---|---|---|
 | `facts` | from 07:05 | Notes the seat versions and lets reviews open requests, downloads the unlock files that are due, builds the sheet. Coinbase down: tried again every minute |
 | `value` | needs facts | `account()` at the same hour |
-| `news` | needs facts, before 08:00 | A failure never stops the forecasts. From 07:35 the forecasts go first and both go without it |
+| `news` | needs facts | A failure never stops the forecasts. From 07:35 the forecasts go first and both go without it. News that comes after 08:00 still helps the memo: it then waits for the steady part's turn, and so does the last try after two that failed |
 | `forecast:<arm>` | needs facts, before 08:00 | Waits for news until `NEWS_WAIT_MINUTES` past 07:00. The clock is read again just before the write: 08:00 or later means missed, never filled in |
 | `steady` | needs facts, from 08:00 | `trade_steady` |
 | `memo` | needs facts, from 08:05, after the steady part's turn | Only when `memo_reasons` gives one, or a memo day was missed the day before. If that day has no sheet, only its weekday is known |
-| `judges` | needs memo | Packet first, then each judge that is set up. Never one judge's answer in the other's request |
+| `judges` | needs memo, from 08:05, after the steady part's turn | Packet first, then each judge that is set up. Never one judge's answer in the other's request. Ideas that the day's AI limit leaves without a judge are judged the next morning, once. The step is then done, with a note |
 | `decision` | needs judges | One `LOOP_DECISION` per idea. A judge that is missing, not approved or out of tries has no answer, and the idea is `not_judged` |
 | `prices` | from 09:05 | The 08:00 prices of `D`, from the finished candle |
 | `grades` | needs prices | Every forecast whose period has ended, also of earlier days |
 | `lessons` | needs grades | Ends lessons after 28 days, renews or drops them |
 | `weekly` | Sunday, needs lessons | Only while `lessons_on` |
-| `practice` | Tuesday, Thursday, Saturday, from 08:00 | One pair for each judge that has no result yet |
+| `practice` | Tuesday, Thursday, Saturday, from 08:05, after the steady part, memo, judges and decisions | One pair for each judge that has no result yet. At the day's AI limit it goes on on the next practice day, and the step is done, with a note |
 | `reviews` | needs grades | Starts rounds, runs reviews, opens requests |
 | `recheck` | needs grades | Task 14's separate calculation over the last days |
 | `done` | when nothing is left to do or to try | `complete` is true when no step was missed and the recheck found no difference. A seat that is not set up is not a missed step, except the scanner |
 
-- `Blocked("TRY_LATER")` and a `SeatError` that may pass leave the step due. `NO_TRIES_LEFT`, a limit reached, `BadAnswer` or an error that cannot pass make it missed at once.
+- `Blocked("TRY_LATER")` and a `SeatError` that may pass leave the step due. `NO_TRIES_LEFT`, a limit reached, `BadAnswer` or an error that cannot pass make it missed at once. Only judges and practice are put off instead when the day's limit is what stopped them. The reason names what stopped the last try.
 - A practice call is named `practice:<n>:<a or b>:<seat>:<version>:<D>`: a new version never gets an old answer, and a day with a failed connection does not use up the pair. `BadAnswer` is recorded with `answer_record(..., None)`. A `SeatError` or `Blocked` records nothing. `next_days` gets only days before `D`.
 - `ask_news` gets `open_trades(store)`. The weekly review is not bought when all five places are taken after today's lessons have ended, or when no forecast has been graded in the past week.
 - A wait that was met in loop day `D - 1` is offered to the memo of `D`. If that memo was missed, it is offered once more on `D + 1`, and never after. An idea that was itself brought back is never offered again.
@@ -726,13 +730,13 @@ def test_recheck_does_not_borrow_the_code_it_checks(): ...   # ast scan of impor
 - `tick`: one pass of the hour and the morning, counted as touched by a person. Refused while `serve` runs.
 - `status`: today's steps in plain words. `acceptance`: the ten-day test. `recheck`: the separate calculation for the last ten days. These three only read.
 - `rehearse --days N [--start YYYY-MM-DD]`: the whole loop in memory, with real past prices, a clock that jumps from one due minute to the next and made-up AI answers. It prints what happened each day and says "rehearsal, made-up answers" on every line of its summary. `--page` serves the page from it afterwards, labelled as a rehearsal. It never touches a ledger. Both judges start as if they had passed the mistake test, so that ideas get paper money and the whole path is used; the summary says so.
-- `python -m catalyst_lab.loop.cli serve --host 0.0.0.0 --port 8080` works as well: the cloud image starts it that way.
+- `python -m catalyst_lab.loop.cli serve --host :: --port 8080` works as well: the cloud image starts it that way. `::` listens on IPv4 and IPv6, because the cloud's private network can use either.
 - No command can answer a request to the owner.
-- The Anthropic client is made here, only when a seat in the settings needs it and `ANTHROPIC_API_KEY` is set: `max_retries=0` and a timeout of ten minutes. Without a key the seat is "not set up" and everything else runs.
+- The Anthropic client is made here, only when a seat in the settings needs it and `ANTHROPIC_API_KEY` is set: `max_retries=0`, and five minutes of silence end the connection. Without a key the seat is "not set up" and everything else runs.
 
 **Where it runs** (Railway, the project's present host)
 - `.railway/railway.ts` gets a service `loop` (one copy, no overlap, `/health`, the `catalyst_risk` connection by reference, `LOOP_OWNER_PASSPHRASE`, `LOOP_SEATS_JSON` and `ANTHROPIC_API_KEY` kept with `preserve()`), and one constant, `OLD_ENGINE_PARKED = true`.
-- Leaving a service out of that file deletes it with its secrets and its disk. So a parked `trader` and `jobs` stay in the file and only start `cloud_entry parked`, which says so and ends with 0. No broker or old AI call is made. The public page stays as it is, without a "next run".
+- Leaving a service out of that file deletes it with its secrets and its disk. So a parked `trader` and `jobs` stay in the file and only start `cloud_entry parked`, which says so and ends with 0. No broker or old AI call is made. The public page stays as it is, without a "next run": it gets `EXPERIMENT_ENGINE_PARKED=1`. The service `loop` has a small empty disk, only because the cloud then stops the old copy before it starts the new one; two copies can never hold the ledger.
 - `ops` keeps the backups, the audit checkpoints and the disk alarms. While the old engine is parked it asks the loop's `/health` instead of the trader's status (`CLOUD_ENGINE_PARKED=1`), alarms when the loop does not answer, and does not ask for the old nightly scorecard.
 - With `OLD_ENGINE_PARKED = false` the file means exactly what it means today, plus the loop. The existing tests run that way.
 
