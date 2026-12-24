@@ -56,6 +56,14 @@ The spec leaves these open or silent. They are choices, not tested results.
 | Practice memos | Judged without web access, so the test repeats exactly |
 | Late review | A review waits until at least 90% of the mornings it covers are graded |
 | Answer served by another model | News, weekly review and practice writing accept it. Forecasts, memos and judges do not, because a new model is a new version |
+| Hourly work | Starts five minutes past the hour, so that the hour's candles are published. It still trades at the hour's opening price, which was fixed before the decision could use anything later |
+| Unlock files | Each coin is downloaded again when its last readable copy is seven days old, and a failed one the next morning. Insiders listed without dates make a coin "unknown" (Hyperliquid today) |
+| Unlock window | Opens at 00:00 UTC, seven days before the unlock's UTC day |
+| Price at or below the exit | Never bought: the idea is already proven wrong |
+| Missing facts | Only what a gate or a size uses can block: this hour's price, 90-day volatility, 30-day volume, the Bitcoin reading, unlock status and calendar |
+| Steady part's 15% | Its fall from its best point, as a share of the account's value at that best point |
+| Lessons review | A pass also needs a higher score with lessons than without |
+| AI records | Costs in `LOOP_AI`, whole answers and pages apart in `LOOP_AI_TEXT` |
 | Growing after a yes | Idea size doubles (5% each, 0.5% at risk). Still three open |
 
 **Not in this plan:** the Alpaca paper account (step 2), the second company's AI connection (written when the owner picks one; until then that judge is shown as "not set up" and no idea gets paper money), and writing a new improved scanner version (first possible after day 28).
@@ -145,7 +153,7 @@ class Followed:
 | `LOOP_FORECAST` | `loop:D:forecast:<arm>` |
 | `LOOP_MISSED` | `loop:D:missed:<step>` |
 | `LOOP_GRADE` | `loop:D:grade:<1 or 7>:<arm>` |
-| `LOOP_AI` | `loop:ai:<call>:<try>:start`, `:done`, `:failed` |
+| `LOOP_AI`, `LOOP_AI_TEXT` | `loop:ai:<call>:<try>:start`, `:done`, `:failed`; `:text` |
 | `LOOP_FILL` | `loop:fill:<fill_id>` |
 | `LOOP_HOUR` | `loop:hour:<UTC hour>` |
 | `LOOP_PACKET`, `LOOP_VERDICT`, `LOOP_DECISION`, `LOOP_WAIT_MET`, `LOOP_FOLLOWED` | `loop:idea:<id>:packet`, `judge:<seat>`, `decision`, `wait-met`, `followed` |
@@ -153,7 +161,7 @@ class Followed:
 | `LOOP_LESSON`, `LOOP_LESSON_END` | `loop:lesson:<id>`, `loop:lesson:<id>:end` |
 | `LOOP_PRACTICE`, `LOOP_PRACTICE_ANSWER` | `loop:practice:<n>`, `loop:practice:<n>:<a or b>:<seat>` |
 | `LOOP_ROUND`, `LOOP_REVIEW` | `loop:round:<experiment>:<n>`, `loop:review:<experiment>:<n>:<28, 56 or 84>` |
-| `LOOP_UNLOCKS`, `LOOP_RECHECK` | `loop:unlocks:<ISO week>`, `loop:D:recheck` |
+| `LOOP_UNLOCKS`, `LOOP_RECHECK` | `loop:unlocks:D`, `loop:D:recheck` |
 | `LOOP_PAUSE`, `LOOP_ASK`, `LOOP_ANSWER` | `loop:pause:<scope>:<n>`, `loop:ask:<ask_id>`, `loop:ask:<ask_id>:answer` |
 
 ---
@@ -223,7 +231,7 @@ def test_nothing_in_the_loop_can_reach_a_broker(): ...
 **Interfaces:**
 - Consumes: Task 1.
 - Produces, `market.py`: `Market` protocol: `daily(coin, last_day: date, count: int) -> list[DayBar]` (ascending, finished days only, gaps left out), `hour_open(coin, at) -> Decimal | None`, `hours(coin, start, end) -> list[HourBar]` (finished hours only). `CoinbaseMarket(reader, now: Callable)`. Raises `MarketDown(code)` when Coinbase cannot be read, which is different from "no candle".
-- Produces, `unlocks.py`: `parse_schedule(document) -> list[Unlock]`, `Unlock(day, share)`; `UnlockBook.from_records(records, handcheck, now)`, `.status(coin) -> "scheduled" | "none_known" | "unknown" | "stale"`, `.next_large(coin, after: date) -> Unlock | None`; `fetch_schedules(client) -> dict` stored weekly as `LOOP_UNLOCKS` `loop:unlocks:<ISO week>`; `SLUGS: dict[str, str]`.
+- Produces, `unlocks.py`: `parse_schedule(document) -> list[Unlock]`, `Unlock(day, share)`; `UnlockBook.from_records(records, handcheck, now)`, `.status(coin) -> "scheduled" | "none_known" | "unknown" | "stale"`, `.next_large(coin, after: date) -> Unlock | None`; `fetch_schedules(client) -> dict` stored as `LOOP_UNLOCKS` `loop:unlocks:D`; `SLUGS: dict[str, str]`.
 - Produces, `facts.py`: `build_facts(day, now, market, unlocks, calendar) -> dict`:
 
 ```python
@@ -254,7 +262,7 @@ def test_the_calendar_covers_2027():
     calendar = MacroCalendar.load()
     assert calendar.covers_through == date(2027, 12, 31)
     # CPI: 13 Jan, 11 Feb, 10 Mar, 13 Apr, 12 May, 10 Jun, 14 Jul, 11 Aug, 14 Sep, 14 Oct, 10 Nov, 10 Dec
-    # Fed: 27 Jan, 17 Mar, 28 Apr, 9 Jun, 28 Jul, 15 Sep, 27 Oct, 17 Nov
+    # Fed: 27 Jan, 17 Mar, 28 Apr, 9 Jun, 28 Jul, 15 Sep, 17 Nov (the 26-27 October meeting announces no decision)
 def test_the_sheet_uses_only_finished_days(): ...          # a candle for the running UTC day is not used
 def test_a_coin_with_no_candle_this_hour_has_no_price_and_the_rest_do(): ...
 def test_btc_reading_before_is_yesterdays(): ...
@@ -300,9 +308,9 @@ def test_steady_fall_is_measured_from_its_best_point():    # gains 0, 5000, -100
 **Files:** Create `loop/seats.py`, `loop/claude_seat.py`, `loop/desk.py`. Modify `pyproject.toml`, `uv.lock`, `deploy/requirements.managed.txt` (regenerate with the `uv export` command in its header). Test: `tests/test_loop_seats.py`, `tests/test_loop_desk.py`
 
 **Interfaces:**
-- Produces, `seats.py`: `SeatRequest(call: str, seat: str, system: str, prompt: str, schema: dict, web: bool, max_tokens: int, other_model_ok: bool)`; `Page(url, title, text: str | None)`; `SeatReply(data: dict, model: str, served_model: str, pages: tuple[Page, ...], usage: dict, cost_usd: Decimal)`; `SeatError(code: str, again: bool, cost_usd: Decimal = 0)`; `Seat` protocol `ask(request) -> SeatReply`; `ScriptedSeat(answers: Callable[[SeatRequest], dict])`; `version_id(config: SeatConfig, prompt_version: str) -> str`.
+- Produces, `seats.py`: `SeatRequest(call: str, seat: str, system: str, prompt: str, schema: dict, web: bool, max_tokens: int, other_model_ok: bool, prompt_version: str)` (it refuses a schema the provider would refuse); `Page(url, title, text: str | None)`; `SeatReply(data: dict, model: str, served_model: str, pages: tuple[Page, ...], usage: dict, cost_usd: Decimal)`; `SeatError(code: str, again: bool, cost_usd: Decimal = 0)`; `Seat` protocol `ask(request) -> SeatReply`; `ScriptedSeat(answers: Callable[[SeatRequest], dict])`; `version_id(config: SeatConfig, prompt_version: str) -> str`.
 - Produces, `claude_seat.py`: `ClaudeSeat(config, client)`.
-- Produces, `desk.py`: `Desk(store, seats, now)`, `.ask(day, request, priority) -> SeatReply` with `priority` one of `practice`, `memo`, `forecast`; `.spent(day) -> Decimal`, `.spent_month(day) -> Decimal`; raises `Blocked(code)` with `SEAT_NOT_SET_UP`, `VERSION_NOT_APPROVED`, `DAY_LIMIT`, `MONTH_LIMIT`, `NO_TRIES_LEFT`, `TRY_LATER`.
+- Produces, `desk.py`: `Desk(store, seats, now, approved)` where `approved(seat, version_id) -> bool` allows nothing by default and `every_version` is for tests and rehearsals, `.ask(day, request, priority) -> SeatReply` with `priority` one of `practice`, `memo`, `forecast`; `.spent(day) -> Decimal`, `.spent_month(day) -> Decimal`; raises `Blocked(code)` with `SEAT_NOT_SET_UP`, `VERSION_NOT_APPROVED`, `DAY_LIMIT`, `MONTH_LIMIT`, `NO_TRIES_LEFT`, `TRY_LATER`.
 - Rules for `ClaudeSeat`: re-read the `claude-api` skill before writing it. Official SDK, streamed, final message collected; `output_config` with `format` (JSON schema) and an explicit `effort`; no forced tool choice; no sampling settings; web access through the server-side search and fetch tools, continuing on `pause_turn` with every earlier paused reply kept; the JSON is read from the last text block; `refusal`, `max_tokens` and `schema_enforcement_failed` become a `SeatError`; server-side fallbacks only when `other_model_ok`; if the served model differs and that flag is off, the answer is a `SeatError`; cost from the usage numbers and the prices in settings, doubled when another model served it.
 - Rules for `Desk`: write `:start` with the reserved cost before the call; reserved cost = the request's `max_tokens` at the output price plus a fixed allowance for input and searches per request kind; a start with no end counts at its reserved cost; a recorded `:done` is returned without a new call.
 

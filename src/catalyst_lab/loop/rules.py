@@ -14,6 +14,21 @@ COINS = (
     "RENDER", "SHIB", "SKY", "SOL", "SUSHI", "TRUMP", "UNI", "WIF", "XRP", "XTZ", "YFI",
 )
 
+# --- The day (section 12) ---------------------------------------------------------------------
+HOUR_GRACE_MINUTES = 5  # Builder's choice: by then the hour's candles are published.
+NEWS_WAIT_MINUTES = 35  # Builder's choice: forecasts stop waiting for news this long after 07:00.
+MEMO_WEEKDAY = 0  # Monday.
+WEEKLY_WEEKDAY = 6  # Builder's choice: Sunday.
+PRACTICE_WEEKDAYS = (1, 3, 5)  # Builder's choice: Tuesday, Thursday and Saturday.
+
+# --- The morning sheet (sections 12 and 15) ---------------------------------------------------
+RETURNS = {"ret1": 1, "ret7": 7, "ret28": 28, "ret90": 90}
+VOLATILITY_DAYS = 90
+VOLUME_DAYS = 30
+HIGH_DAYS = 20
+LEAST_DAYS = 20  # Fewer daily moves or volumes than this say too little.
+AHEAD_DAYS = 14
+
 # --- The steady part (section 3) --------------------------------------------------------------
 STEADY_COINS = ("BTC", "ETH")
 STEADY_FULL = D("0.10")  # Of the account, per coin, when all ten checks say yes.
@@ -33,6 +48,7 @@ MAX_HOLD_DAYS = 28
 BTC_GATE = 0.5
 WORTH_MULTIPLE = 2
 WAIT_DAYS = 7
+SALE_WAIT_HOURS = 24  # With no price for this long after the holding time: unknown.
 BIG_MOVE = 0.08  # A Bitcoin day that makes the next morning a memo day.
 
 # --- Trading costs, per side (section 16) -----------------------------------------------------
@@ -50,7 +66,8 @@ DAY_STOP_BUYING = 0.02
 DAY_CLOSE_IDEAS = 0.03
 LEARNING_STOP = 0.02
 TYPE_MIN_IDEAS = 20
-RANGE_DRAWS = 5000  # Resamples behind every "90% range".
+RANGE_DRAWS = 5000  # Resamples behind every range of an average.
+RANGE = 0.90  # The share of the resamples that the range covers.
 
 # --- Unlocks (section 17) ---------------------------------------------------------------------
 UNLOCK_SHARE = 0.05
@@ -73,6 +90,7 @@ OUTCOME_DAYS = 7
 REVIEW_DAYS = (28, 56, 84)
 REVIEW_LIMITS = (2.96, 2.10, 1.71)  # Standard deviations above the average shuffled score.
 SHUFFLES = 5000
+JUMPINESS_GROUPS, SIZE_GROUPS = 3, 2
 GRADED_SHARE = 0.9
 ROUND_DAYS = 84
 MAX_ROUNDS = 2

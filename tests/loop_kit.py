@@ -11,6 +11,7 @@ from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal as D
 from functools import cache
 
+from catalyst_lab.loop.book import side_cost
 from catalyst_lab.loop.model import DayBar, HourBar
 from catalyst_lab.loop.rules import COINS
 
@@ -67,18 +68,22 @@ class FakeMarket:
         self.first = start - PAST_DAYS * DAY
         self.hours_made = (PAST_DAYS + AHEAD_DAYS) * 24
         self.dropped, self.replaced, self.shifts = set(), {}, []
+        self.days_made = {}  # (coin, day) -> DayBar or None, until a test changes a price.
         self.down = False
 
     # --- What a test can change ---------------------------------------------------------------
     def drop_hour(self, coin, at):
         self.dropped.add((coin, at))
+        self.days_made.clear()
 
     def set_hour(self, coin, at, open, high, low, close):
         self.replaced[coin, at] = HourBar(at, D(str(open)), D(str(high)), D(str(low)),
                                           D(str(close)))
+        self.days_made.clear()
 
     def shift(self, coin, at, factor):
         self.shifts.append((coin, at, float(factor)))
+        self.days_made.clear()
 
     # --- What the loop reads ------------------------------------------------------------------
     def _bar(self, coin, at):
@@ -125,13 +130,19 @@ class FakeMarket:
             start = datetime(day.year, day.month, day.day, tzinfo=UTC)
             if start + DAY > self.clock.now():
                 continue
-            hours = [bar for h in range(24) if (bar := self._bar(coin, start + h * HOUR))]
-            if hours:
-                close = hours[-1].close
-                dollars = D(str(self.volume.get(coin, 20_000_000)))
-                bars.append(DayBar(day, max(b.high for b in hours), min(b.low for b in hours),
-                                   close, dollars / close))
+            if (coin, day) not in self.days_made:
+                self.days_made[coin, day] = self._day(coin, day, start)
+            if self.days_made[coin, day]:
+                bars.append(self.days_made[coin, day])
         return bars
+
+    def _day(self, coin, day, start):
+        hours = [bar for h in range(24) if (bar := self._bar(coin, start + h * HOUR))]
+        if not hours:
+            return None
+        close, dollars = hours[-1].close, D(str(self.volume.get(coin, 20_000_000)))
+        return DayBar(day, max(b.high for b in hours), min(b.low for b in hours), close,
+                      dollars / close)
 
 
 def facts_sheet(day=date(2026, 12, 28), **changes):
@@ -140,13 +151,14 @@ def facts_sheet(day=date(2026, 12, 28), **changes):
     rng = random.Random(day.toordinal())
     coins = {}
     for number, coin in enumerate(COINS):
-        price = D(str(100 + number))
+        price, dvol30 = D(str(100 + number)), round(10 ** rng.uniform(5.5, 9), 2)
         coins[coin] = {
             "price": str(price), "close": str(price), "ret1": round(rng.gauss(0, 0.03), 4),
             "ret7": round(rng.gauss(0, 0.08), 4), "ret28": round(rng.gauss(0, 0.2), 4),
             "ret90": round(rng.gauss(0, 0.3), 4), "vol90": round(rng.uniform(0.02, 0.09), 4),
-            "dvol30": round(10 ** rng.uniform(5.5, 9), 2), "high20": round(rng.uniform(.7, 1), 4),
-            "reading": rng.randrange(11) / 10, "days_listed": 900, "side_cost": 0.0035,
+            "dvol30": dvol30, "high20": round(rng.uniform(.7, 1), 4),
+            "reading": rng.randrange(11) / 10, "days_listed": 900,
+            "side_cost": float(side_cost(dvol30)),
             "unlock": {"status": "none_known", "next_large": None, "share": None},
         }
     sheet = {
