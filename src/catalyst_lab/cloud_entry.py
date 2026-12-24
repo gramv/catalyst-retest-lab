@@ -48,7 +48,9 @@ COMPONENTS = {
     "jobs": ("catalyst_lab.cloud_runtime", ("jobs",)),
     # The learning loop and the owner's page: its records are in the ledger. Its volume stays
     # empty and root's (.railway/railway.ts says why it has one), so no state directory either.
-    "loop": ("catalyst_lab.loop.cli", ("serve", "--host", "0.0.0.0", "--port", "8080")),
+    # "::" like the trader: ops asks for its /health over the private network, which can be IPv6
+    # only.
+    "loop": ("catalyst_lab.loop.cli", ("serve", "--host", "::", "--port", "8080")),
     "parked": (None, ()),  # Starts nothing.
     # The owner's fresh backup in the ops shell (package cloud-migrate). The running ops service
     # already prepared its state directory; this only drops root before it writes there.

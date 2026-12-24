@@ -30,7 +30,8 @@ import { defineRailway, postgres, preserve, project, service, volume } from "rai
 //    which then stops after five tries: no backup and no alarm. If that happened, upload the
 //    code, and redeploy ops once ten minutes have passed (its crash-loop breaker).
 // To switch back: set this to false, check that `railway config plan` removes nothing but the
-// variable CLOUD_ENGINE_PARKED of ops, then apply.
+// variables CLOUD_ENGINE_PARKED of ops and EXPERIMENT_ENGINE_PARKED of experiment, then apply.
+// All steps in plain words: docs/LEARNING-LOOP.md, "In the cloud".
 const OLD_ENGINE_PARKED = true;
 function oldEngineStart(component: string): string {
   return `python -m catalyst_lab.cloud_entry ${OLD_ENGINE_PARKED ? "parked" : component}`;
@@ -188,6 +189,8 @@ export default defineRailway(() => {
     env: {
       EXPERIMENT_DATABASE_URL: dsn("catalyst_public", "${{ops.PUBLIC_DATABASE_PASSWORD}}"),
       EXPERIMENT_RESEARCH_SCHEDULE_JSON: "${{trader.MANAGED_RESEARCH_SCHEDULE_JSON}}",
+      // Parked, no run will start: the page then names no next run.
+      ...(OLD_ENGINE_PARKED ? { EXPERIMENT_ENGINE_PARKED: "1" } : {}),
     },
   });
 

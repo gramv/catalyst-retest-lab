@@ -407,7 +407,7 @@ def test_parking_the_old_engine_keeps_its_secrets_and_disks(tmp_path):
     parked, _ = evaluate(tmp_path / "parked", parked=True)
     assert set(parked) == set(running)
     changed = {address for address in running if parked[address] != running[address]}
-    assert changed == {"service.trader", "service.jobs", "service.ops"}
+    assert changed == {"service.trader", "service.jobs", "service.ops", "service.experiment"}
     for name in ("trader", "jobs"):
         before = dict(running[f"service.{name}"]["config"])
         for check in ("healthcheck", "healthcheckTimeout"):
@@ -419,6 +419,26 @@ def test_parking_the_old_engine_keeps_its_secrets_and_disks(tmp_path):
     ops["env"] = {**ops["env"], "CLOUD_ENGINE_PARKED": "1",
                   "MANAGED_STATUS_API": "http://${{loop.RAILWAY_PRIVATE_DOMAIN}}:8080"}
     assert parked["service.ops"]["config"] == ops
+    page = dict(running["service.experiment"]["config"])
+    page["env"] = {**page["env"], "EXPERIMENT_ENGINE_PARKED": "1"}
+    assert parked["service.experiment"]["config"] == page
+
+
+@pytest.mark.parametrize("parked", [False, True])
+def test_the_public_page_knows_whether_the_old_engine_is_parked(tmp_path, monkeypatch, parked):
+    from catalyst_lab import experiment_page
+
+    given = {}
+    monkeypatch.setattr(experiment_page, "create_experiment_app",
+                        lambda url, **settings: given.update(settings))
+    monkeypatch.setattr("uvicorn.run", lambda app, **settings: None)
+    resources, _ = evaluate(tmp_path, parked=parked)
+    schedule = service_env(resources, "trader")["MANAGED_RESEARCH_SCHEDULE_JSON"]
+    env = {name: resolve(value, {"PUBLIC_DATABASE_PASSWORD": "x" * 40,
+                                 "MANAGED_RESEARCH_SCHEDULE_JSON": schedule})
+           for name, value in service_env(resources, "experiment").items()}
+    experiment_page.main([], environ=env)
+    assert given["parked"] is parked and given["schedule"] is not None
 
 
 def test_a_parked_project_can_still_be_migrated(tmp_path):

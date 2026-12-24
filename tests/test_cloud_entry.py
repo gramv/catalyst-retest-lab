@@ -5,9 +5,11 @@ This process is not root, so the root branch is exercised with injected function
 """
 
 import os
+import socket
 import stat
 import subprocess
 import sys
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -23,8 +25,50 @@ def test_components_map_to_fixed_argv_without_a_shell():
         sys.executable, "-m", "catalyst_lab.cloud_provision", "initial"]
     assert cloud_entry.command(["provision", "rotate-passwords"])[1][-1] == "rotate-passwords"
     assert cloud_entry.command(["loop"]) == ("loop", [
-        sys.executable, "-m", "catalyst_lab.loop.cli", "serve", "--host", "0.0.0.0",
+        sys.executable, "-m", "catalyst_lab.loop.cli", "serve", "--host", "::",
         "--port", "8080"])
+
+
+def test_the_guide_names_the_loops_real_start_command():
+    guide = Path(__file__).resolve().parents[1] / "docs" / "LEARNING-LOOP.md"
+    words = " ".join(["python", *cloud_entry.command(["loop"])[1][1:]])
+    assert f"`{words}`" in guide.read_text()
+
+
+ADDRESS = """
+import sys, threading, time
+import httpx, uvicorn
+from fastapi import FastAPI
+from catalyst_lab.loop import cli
+
+args = cli._parser().parse_args(sys.argv[1:])
+app = FastAPI()
+app.get("/health")(lambda: {"ok": True})
+web = uvicorn.Server(cli._web(app, args))
+bound = cli._socket(web.config)
+threading.Thread(target=web.run, args=([bound],), daemon=True).start()
+while not web.started:
+    time.sleep(0.01)
+for host in ("127.0.0.1", "[::1]"):
+    url = f"http://{host}:{bound.getsockname()[1]}/health"
+    print(httpx.get(url, trust_env=False, timeout=5).json()["ok"])
+"""
+
+
+def test_the_loops_address_answers_on_ipv4_and_on_ipv6():
+    """The cloud's private network, where ops asks for /health, can be IPv6 only. This is the
+    address of the real start command, bound by the loop's own code, on a free port."""
+    try:
+        with socket.create_server(("::1", 0), family=socket.AF_INET6):
+            pass
+    except OSError:
+        pytest.skip("IPv6 is unavailable on this host")
+    words = cloud_entry.command(["loop"])[1][3:]
+    words[words.index("--port") + 1] = "0"
+    source = os.path.dirname(os.path.dirname(cloud_entry.__file__))
+    asked = subprocess.run([sys.executable, "-c", ADDRESS, *words], env={"PYTHONPATH": source},
+                           capture_output=True, text=True, timeout=60)
+    assert (asked.returncode, asked.stdout) == (0, "True\nTrue\n"), asked.stderr[-2000:]
 
 
 @pytest.mark.parametrize("argv", [[], ["web"], ["trader", "--port", "1"], ["provision"],
