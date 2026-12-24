@@ -64,6 +64,14 @@ The spec leaves these open or silent. They are choices, not tested results.
 | Steady part's 15% | Its fall from its best point, as a share of the account's value at that best point |
 | Lessons review | A pass also needs a higher score with lessons than without |
 | AI records | Costs in `LOOP_AI`, whole answers and pages apart in `LOOP_AI_TEXT` |
+| A broken condition | Shown by one saved source: a news item of that morning, or a place on that morning's sheet |
+| A wrong answer about an open idea | After the second try the trade stays open and the 33 forecasts still count |
+| Incomplete ideas, and ideas that quote a lesson | Recorded with their problems. Not judged, not followed, not counted |
+| Results that count (growing, pausing a type) | Complete ideas only, funded or not. An idea brought back after "wait" is shown apart and never counted |
+| A caught practice error | The right kind, in the right field or in the text that shows the same wrong number or date |
+| A judge without a usable practice answer | On a changed memo a miss, on a clean one a false alarm. A failed connection is neither: another day tries again |
+| The old version after a change | Only the lessons takeover runs the old scanner for 28 days. A replaced AI model is no longer in the settings, so it cannot be called |
+| When the scanner fails | The page says that a replacement is needed. The request opens once the settings hold one |
 | Growing after a yes | Idea size doubles (5% each, 0.5% at risk). Still three open |
 
 **Not in this plan:** the Alpaca paper account (step 2), the second company's AI connection (written when the owner picks one; until then that judge is shown as "not set up" and no idea gets paper money), and writing a new improved scanner version (first possible after day 28).
@@ -151,7 +159,7 @@ class Followed:
 | `LOOP_START` | `loop:start` |
 | `LOOP_FACTS`, `LOOP_NEWS`, `LOOP_VALUE`, `LOOP_PRICES`, `LOOP_STEADY`, `LOOP_MEMO`, `LOOP_DONE` | `loop:D:facts`, `news`, `value`, `prices`, `steady`, `memo`, `done` |
 | `LOOP_FORECAST` | `loop:D:forecast:<arm>` |
-| `LOOP_MISSED` | `loop:D:missed:<step>` |
+| `LOOP_MISSED`, `LOOP_TOUCHED` | `loop:D:missed:<step>`, `loop:D:touched` |
 | `LOOP_GRADE` | `loop:D:grade:<1 or 7>:<arm>` |
 | `LOOP_AI`, `LOOP_AI_TEXT` | `loop:ai:<call>:<try>:start`, `:done`, `:failed`; `:text` |
 | `LOOP_FILL` | `loop:fill:<fill_id>` |
@@ -176,7 +184,7 @@ Every module that writes or reads a record uses these fields. Prices and dollars
 | `LOOP_NEWS` | `items: [{"what", "coins", "when", "url"}]`, `dropped: int` |
 | `LOOP_VALUE` | `value`, `cash`, `steady`, `ideas` (what each part holds, in dollars), `steady_gain`, `ideas_gain`, `prices: {coin: text}`; the account at the morning run |
 | `LOOP_PRICES` | `prices: {coin: text or null}` at 08:00 New York, for all 33 coins, read once that hour's candle is finished |
-| `LOOP_FORECAST` | `arm`, `version`, `market_view`, `cash_better`, `what_changed`, `forecasts: {coin: {"p7", "p1"}}`, `open_ideas: [{"idea_id", "broken", "condition", "url"}]`, `lessons_shown: [lesson_id]` |
+| `LOOP_FORECAST` | `arm`, `version`, `market_view`, `cash_better`, `what_changed`, `forecasts: {coin: {"p7", "p1"}}`, `open_ideas: [{"idea_id", "broken", "condition", "fact", "url"}]`, `lessons_shown: [lesson_id]` |
 | `LOOP_GRADE` | `day`, `horizon` (1 or 7), `arm`, and what `grading.grade` returns |
 | `LOOP_STEADY` | `readings`, `targets`, `traded: {coin: dollars}`, `skipped: text or null` |
 | `LOOP_MEMO` | `arm`, `reasons: [text]`, `view`, `no_trade_reason`, `ideas: [{"idea_id", "draft", "problems": [text], "judged": bool, "back_again": idea_id or null}]` |
@@ -190,7 +198,7 @@ Every module that writes or reads a record uses these fields. Prices and dollars
 | `LOOP_LIMIT` | `level` (2 or 3), `loss`, `at` |
 | `LOOP_LESSON` | the fields of `Lesson`, `renews: lesson_id or null` |
 | `LOOP_LESSON_END` | `lesson_id`, `day`, `result`: `renew` or `drop`, `right`, `graded` |
-| `LOOP_PRACTICE` | `n`, `a` and `b`: each `{"day", "packet", "planted": {"field", "kind"} or null}` |
+| `LOOP_PRACTICE` | `n`, `a` and `b`: each `{"day", "packet", "planted": {"field", "kind", "also": [field]} or null}` |
 | `LOOP_PRACTICE_ANSWER` | `n`, `memo`: `a` or `b`, `seat`, `version`, `answer`, `errors`, `caught: bool or null`, `false_alarm: bool or null` |
 | `LOOP_SEAT` | `seat`, `version`, `n`, `how`: `first` or `yes`, `day` |
 | `LOOP_ROUND` | `experiment`: `scanner` or `lessons`, `arm`, `against: arm or null`, `round` (1 or 2), `first_day`, `groups` |
@@ -199,6 +207,8 @@ Every module that writes or reads a record uses these fields. Prices and dollars
 | `LOOP_ASK` | `ask_id`, `what`, `detail: dict`, `question` (plain English), `expires` |
 | `LOOP_ANSWER` | `ask_id`, `yes: bool` |
 | `LOOP_MISSED` | `step`, `reason` |
+| `LOOP_TOUCHED` | `by` |
+| `LOOP_RECHECK` | `differences: [text]` |
 | `LOOP_DONE` | `day`, `started_by`: `timer` or `person`, `missed: [step]`, `complete: bool` |
 
 A **version** is `version_id(seat settings, PROMPTS[seat])`: one per seat, for everything that seat is told. A new model, effort or instruction makes a new one.
@@ -440,7 +450,7 @@ def test_two_identical_scanners_are_not_yet(): ...                 # sd is zero:
 
 **Interfaces:**
 - Consumes: `Desk`, `SeatRequest`, facts sheet, `lessons.shown(...)` text lines (Task 8), open ideas.
-- Produces: `ask_news(day, facts, desk) -> dict` (the fields of `LOOP_NEWS`); `ask_forecast(day, arm: str, facts, news: dict | None, lesson_lines: list[str], open_ideas: list[dict], desk) -> dict` (`market_view`, `cash_better`, `what_changed`, `forecasts`, `open_ideas`); `check_forecast(data, open_ideas, news) -> list[str]`; `BadAnswer(problems)`, raised when the second answer is still wrong. `open_ideas` holds `{"idea_id", "coin", "view", "breaks_if": [text], "bought_at", "bought_price", "exit_price", "target", "ends"}`. Calls are named `<day>:news` and `<day>:forecast:<arm>`. Without news the forecast is made from the facts alone, and the prompt says so.
+- Produces: `ask_news(day, facts, desk, open_ideas=()) -> dict` (the fields of `LOOP_NEWS`; the session looks up whether a condition of an open idea has happened); `ask_forecast(day, arm: str, facts, news: dict | None, lesson_lines: list[str], open_ideas: list[dict], desk) -> dict` (`market_view`, `cash_better`, `what_changed`, `forecasts`, `open_ideas`); `check_forecast(data, open_ideas, facts, news) -> list[str]`; `BadAnswer(problems)`, raised when the second answer is still wrong. `open_ideas` holds `{"idea_id", "coin", "view", "breaks_if": [text], "bought_at", "bought_price", "exit_price", "target", "ends"}`. Calls are named `<day>:news` and `<day>:forecast:<arm>`. Without news the forecast is made from the facts alone, and the prompt says so.
 - Both arms send the same text except for the lessons block. No web access for forecasts. A news item whose address was not among the opened or returned pages is dropped and counted. The prompt follows §4: market first, then what changed and who must act, then every coin, then open ideas; it says that 50% is a normal answer.
 
 - [ ] **Step 1: Failing tests**
@@ -450,7 +460,7 @@ def test_the_two_scanners_get_the_same_facts_except_the_lessons(): ...   # diff 
 def test_a_forecast_needs_all_33_coins_and_real_chances(): ...           # missing, extra, 1.2, NaN -> problems listed
 def test_forecasts_never_ask_for_the_web(): assert request.web is False
 def test_news_without_a_page_behind_it_is_dropped(): ...
-def test_an_idea_can_only_be_called_broken_by_its_own_written_condition_and_a_saved_page(): ...
+def test_an_idea_can_only_be_called_broken_by_its_own_written_condition_and_a_saved_source(): ...
 def test_web_text_is_marked_as_data(): ...    # news appears only inside the JSON data block
 ```
 
@@ -484,7 +494,7 @@ def test_a_lesson_ends_after_28_days(): ...
 - Consumes: Tasks 1, 2, 4, 7; lesson lines from Task 8 for the leak check.
 - Produces, `memo.py`: `memo_reasons(day, facts, waits_met: list[str], carried: list[str]) -> list[str]`; `ask_memo(day, facts, news, reasons, forecast, back_again: list[dict], lesson_lines: list[str], open_coins: list[str], desk) -> dict` (web allowed, call `<day>:memo`) with `view`, `no_trade_reason` and `ideas` as in `LOOP_MEMO`; `check_draft(draft, facts, pages) -> list[str]`; `render(text, figures) -> str`; `to_idea(day, draft) -> Idea`. The answer goes back once with all its problems (`ask_checked`); an idea that is still incomplete is stored with `judged: false`. `back_again` holds earlier ideas whose judge named a price or date that has now been met: `{"idea_id", "draft", "waits": [{"kind", "value"}]}`. At most one idea per coin in a memo.
 - A draft has: `coin`, `kind`, `view`, `why_wrong`, `expected`, `contrary` (`claim`, `url` or `fact`), `breaks_if` (1 to 4 conditions), `entry_max`, `exit_price`, `target`, `hold_days`, `round_trip_cost`, `event_plan` (a plan per outcome, or null), `chance`, and `figures: [{"id", "label", "value", "fact" | "url"}]`. Prose refers to figures as `[[id]]`; `render` fills them in. A figure with a `fact` path must equal the sheet.
-- Produces, `judging.py`: `PACKET_FIELDS` (the approved list; no author, `chance`, lessons or past results); `packet(idea, facts) -> dict`; `quotes_a_lesson(packet, lesson_lines) -> bool` (a lesson id or any six words in a row); `ask_judge(seat, day, call, packet, desk, *, web: bool, priority: str) -> Verdict` (calls `<idea_id>:<seat>` and `practice:<n>:<a or b>:<seat>`; a verdict that is still not usable after the second answer raises `BadAnswer` from `scan.py`); `answer(verdict) -> str` (a "yes" to a fixed question turns any answer into `reject`); `ERROR_KINDS = ("wrong_figure", "wrong_date", "missing_cost", "broken_limit", "missing_contrary", "other")` and `ERROR_FIELDS`, the names a judge may report; `result(verdicts: dict[str, Verdict | None]) -> str` (`reject` if any judge rejects, else `wait` if any waits, else `fund` if both fund, else `not_judged`); `wait_met(wait, decided_at, hours, now) -> bool`.
+- Produces, `judging.py`: `PACKET_FIELDS` (the approved list; no author, `chance`, lessons or past results); `packet(idea, facts) -> dict`; `quotes_a_lesson(packet, lesson_lines) -> bool` (a lesson id or any six words in a row); `ask_judge(seat, day, call, packet, desk, *, web: bool, priority: str) -> Verdict` (calls `<idea_id>:<seat>` and, for practice, see Task 12; a verdict that is still not usable after the second answer raises `BadAnswer` from `scan.py`); `answer(verdict) -> str` (a "yes" to a fixed question turns any answer into `reject`); `ERROR_KINDS = ("wrong_figure", "wrong_date", "missing_cost", "broken_limit", "missing_contrary", "other")` and `ERROR_FIELDS`, the names a judge may report; `result(verdicts: dict[str, Verdict | None]) -> str` (`reject` if any judge rejects, else `wait` if any waits, else `fund` if both fund, else `not_judged`); `wait_met(wait, decided_at, hours, now) -> bool`.
 
 - [ ] **Step 1: Failing tests**
 
@@ -513,7 +523,7 @@ def test_wait_is_met_by_price_or_date_within_seven_days_only(): ...
 
 **Interfaces:**
 - Consumes: `memo.check_draft`, `judging.packet`, `ask_judge`, `Desk`.
-- Produces: `PLANTS = ("wrong_figure", "wrong_date", "missing_cost", "broken_limit", "missing_contrary")`; `plant(draft, kind, seed) -> tuple[dict, dict]` (the changed draft and `{"field", "kind"}`); `write_pair(n, day_a, day_b, sheets: dict[date, dict], today, desk) -> dict` (the fields of `LOOP_PRACTICE`; the `writer` seat writes one memo per day, calls `practice:<n>:<a or b>:write`; code checks every figure; one is planted; order is random from the seed; kinds of error take turns); `next_days(used, saved) -> tuple[date, date] | None`; `next_pair(answers, seat, version, written: int) -> int | None` (the first pair this judge has not finished; a judge that joins late starts at pair 1; None once it has a result); `caught(errors, planted) -> bool`; `false_alarm(errors) -> bool`; `standing(answers, seat, version) -> dict` with `pairs`, `catches`, `false_alarms`, `result` one of `PASS`, `FAIL`, `GOING`.
+- Produces: `PLANTS = ("wrong_figure", "wrong_date", "missing_cost", "broken_limit", "missing_contrary")`; `plant(draft, kind, sheet, seed) -> tuple[dict, dict]` (the changed draft and `{"field", "kind", "also"}`); `write_pair(n, day_a, day_b, sheets: dict[date, dict], today, desk, earlier=()) -> dict` (the fields of `LOOP_PRACTICE`; the `writer` seat writes one memo per day, calls `practice:<n>:<a or b>:write:<today>`; `earlier` holds the `LOOP_PRACTICE` records so far, so that coins vary; code checks every figure; one is planted; order is random from the seed; kinds of error take turns); `next_days(used, saved) -> tuple[date, date] | None`; `next_pair(answers, seat, version, written: int) -> int | None` (the first pair this judge has not finished; a judge that joins late starts at pair 1; None once it has a result); `caught(errors, planted) -> bool`; `false_alarm(errors) -> bool`; `answer_record(n, memo, planted, seat, version, verdict or None) -> dict` (the fields of `LOOP_PRACTICE_ANSWER`); `standing(answers, seat, version) -> dict` with `pairs`, `catches`, `false_alarms`, `result` one of `PASS`, `FAIL`, `GOING`.
 
 - [ ] **Step 1: Failing tests**
 
@@ -569,10 +579,50 @@ def test_a_replacement_starts_with_and_without_lessons_at_day_zero(): ...
 
 **Interfaces:**
 - Consumes: everything above.
-- Produces, `trader.py`: `run_hour(store, market, now) -> dict`; `trade_steady(store, market, day, now) -> dict`. Each reads the book, decides and writes its fills in one `store.transaction()`, with fill ids fixed by what caused them (`<day>:steady:<coin>`, `<idea_id>:buy`, `<idea_id>:sell`).
-- Order inside `run_hour`: exits of open trades, unlock window sales, one-day limits, steady protection, learning pause and type pauses, new buys, waits, then results of followed ideas. If the last recorded hour is more than one hour back, an exit that was reached in between fills at the first price now (§12).
-- Produces, `engine.py`: `Loop(store, market, desk, unlock_source, calendar, settings)`; `.tick(now, started_by: "timer" | "person") -> list[str]` (names of steps finished); `.hourly(now)`; `steps(day, now, store) -> list[StepState(name, state: "done"|"due"|"later"|"missed"|"blocked", reason)]`.
-- Morning order: `facts` (which first downloads the unlock schedules if the saved ones are 7 days old or more), `value`, `news`, `forecast:<arm>` (stored before 08:00 or marked missed), `prices`, `grades`, `steady`, `memo`, `judges`, `decision`, `weekly` (Sunday), `practice` (Tuesday, Thursday, Saturday), `reviews`, `recheck`, `done`. A blocked or missed AI step never stops the steps after it. A forecast is stored only if the clock, read again just before the write, is still before 08:00.
+- Produces, `trader.py`: `run_hour(store, market, unlocks: UnlockBook, now) -> dict` (the fields of `LOOP_HOUR`), `trade_steady(store, market, day, now) -> dict` (the fields of `LOOP_STEADY`), `account(store, market, now) -> dict` (the fields of `LOOP_VALUE`), `book(store) -> Book`, `to_record(fill)`, `from_record(record)`, `open_trades(store) -> list[dict]` (what `ask_forecast` needs as `open_ideas`).
+- Produces, `engine.py`: `Loop(store, market, desk, versions, unlock_client, calendar, now, start_cash, rehearsal=False)`; `.hourly() -> bool`; `.morning(started_by: "timer" | "person") -> list[str]` (names of steps finished in this pass); `steps(store, day, now, versions) -> list[StepState(name, state: "done"|"due"|"later"|"missed"|"not set up"|"not needed", reason)]`, which reads records only, for the page.
+
+**The hour** (`.hourly()`, called every minute, does something once per hour)
+- It works on the hour `H` that contains `now`, from `HOUR_GRACE_MINUTES` past, if `H` has no `LOOP_HOUR` yet. If Coinbase is down it records nothing and is tried again the next minute.
+- All prices are read before the first write. Fills, pauses, limits and the `LOOP_HOUR` record are written in one `store.transaction()`. One lock inside `Loop` keeps the hour and the steady trade from running at the same time; `store.alone()` keeps out a second process.
+- Order: (1) exits, targets and holding time of open trades; (2) sales because an unlock window opened; (3) sales because this morning's official forecast named a broken condition; (4) one-day limits; (5) the steady part's 15%; (6) the learning part's 2% and losing types; (7) new buys; (8) waits; (9) results of followed ideas.
+- An open trade is checked on the finished candles since the last recorded hour. With no gap (one candle) an exit fills at the exit price, or at the candle's open if lower, and a target at the target; if both were reached the exit counts. After a gap, a trade whose exit or target was reached in between is sold at the price at `H`. A sale because of time, an unlock, a broken condition or a limit happens at the price at `H`, and waits for the next hour if the coin has no candle.
+- A holding is valued at the price at `H`; a coin without a candle at its last close in the past 24 hours. That is for valuing only, never for a trade.
+- The one-day limits compare the account now with the latest `LOOP_VALUE`. A `LOOP_LIMIT` counts until a newer `LOOP_VALUE` exists. At 3% every open idea is sold, never the steady part.
+- An idea is bought at the first hour after its `LOOP_DECISION` was written (`fund`), before the next 07:00, when every gate passes with that hour's price. Best expected gain first. Its size follows the account's value at `H`; not enough cash means no buy, with the reason recorded.
+- Costs come from the coin's 30-day volume on the latest sheet. A followed idea keeps the costs of the sheet of its own day, so that its result never changes.
+- Every decided idea is followed with `follow()` from the time of its `LOOP_DECISION`, funded or not, judged or not, Bitcoin and Ether included. The result is recorded once it is final, `NEVER_BOUGHT` one hour later than `follow()` first says it.
+
+**The morning** (`.morning()`, called every minute, does whatever is due and not done)
+- `D = loop_day(now)`. If the day before has no `LOOP_DONE`, it is closed first: whatever is not done is recorded as `LOOP_MISSED`.
+- Steps in this order. A step that waits for its time or for another try does not hold up later steps, except where it says "needs".
+
+| Step | When | Rule |
+|---|---|---|
+| `facts` | from 07:05 | Notes the seat versions and lets reviews open requests, downloads the unlock files that are due, builds the sheet. Coinbase down: tried again every minute |
+| `value` | needs facts | `account()` at the same hour |
+| `news` | needs facts, before 08:00 | A failure never stops the forecasts |
+| `forecast:<arm>` | needs facts, before 08:00 | Waits for news until `NEWS_WAIT_MINUTES` past 07:00. The clock is read again just before the write: 08:00 or later means missed, never filled in |
+| `steady` | needs facts, from 08:00 | `trade_steady` |
+| `memo` | needs facts, from 08:00 | Only when `memo_reasons` gives one, or a memo day was missed the day before |
+| `judges` | needs memo | Packet, lesson check, then each judge that is set up |
+| `decision` | needs judges | One `LOOP_DECISION` per idea. A judge that is missing, not approved or out of tries has no answer, and the idea is `not_judged` |
+| `prices` | from 09:05 | The 08:00 prices of `D`, from the finished candle |
+| `grades` | needs prices | Every forecast whose period has ended, also of earlier days |
+| `lessons` | needs grades | Ends lessons after 28 days, renews or drops them |
+| `weekly` | Sunday, needs lessons | Only while `lessons_on` |
+| `practice` | Tuesday, Thursday, Saturday, from 08:00 | One pair for each judge that has no result yet |
+| `reviews` | needs grades | Starts rounds, runs reviews, opens requests |
+| `recheck` | needs grades | Task 14's separate calculation over the last days |
+| `done` | when nothing is left to do or to try | `complete` is true when no step was missed and the recheck found no difference. A seat that is not set up is not a missed step, except the scanner |
+
+- `Blocked("TRY_LATER")` and a `SeatError` that may pass leave the step due. `NO_TRIES_LEFT`, a limit reached, `BadAnswer` or an error that cannot pass make it missed at once.
+- A practice call is named `practice:<n>:<a or b>:<seat>:<version>:<D>`: a new version never gets an old answer, and a day with a failed connection does not use up the pair. `BadAnswer` is recorded with `answer_record(..., None)`. A `SeatError` or `Blocked` records nothing. `next_days` gets only days before `D`.
+- `ask_news` gets `open_trades(store)`. The weekly review is not bought when all five places are taken after today's lessons have ended, or when no forecast has been graded in the past week.
+- A wait that was met in loop day `D - 1` is offered to the memo of `D`. If that memo was missed, it is offered once more on `D + 1`, and never after. An idea that was itself brought back is never offered again.
+- An idea with `problems` gets a `LOOP_DECISION` of `not_judged` and nothing else: no packet, no judge, no following. `money_problem` and the pause for a type count only ideas whose `back_again` is null.
+- The scanner forecasts only while `version_approved(store, "scanner", versions["scanner"])`. Otherwise its steps are missed, with that reason.
+- A day counts as touched by a person when any pass on it was started by one (`LOOP_TOUCHED`, `loop:D:touched`).
 
 - [ ] **Step 1: Failing tests** (`MemoryStore`, `FakeMarket`, `ScriptedSeat`, fake clock)
 
@@ -605,7 +655,7 @@ def test_twelve_days_including_a_clock_change_grade_themselves(): ...
 **Files:** Create `loop/page.py`, `loop/page.html`. Test: `tests/test_loop_page.py`
 
 **Interfaces:**
-- Produces: `create_loop_app(store, settings, clock, status: Callable[[], dict]) -> FastAPI` with `GET /health` (open; says only whether the timer is alive), `GET /signin`, `POST /signin`, `POST /signout`, `GET /` and `POST /answer`; `page_data(store, now) -> dict`, separate from the HTML so it can be tested.
+- Produces: `create_loop_app(store, settings, versions, now, status: Callable[[], dict]) -> FastAPI` with `GET /health` (open; says only whether the timer is alive), `GET /signin`, `POST /signin`, `POST /signout`, `GET /` and `POST /answer`; `page_data(store, now, versions) -> dict`, separate from the HTML so it can be tested.
 - Sign-in: the passphrase, compared in constant time; five wrong tries lock sign-in for 15 minutes; a signed, http-only, same-site-strict cookie for 12 hours, marked secure unless the host is local. `POST /answer` needs the cookie and a one-use form token bound to that request id.
 - The page shows, in this order (§9): did every step run (missed in red, with the reason); money (value, steady, ideas, cash, and why cash); waiting for your yes or no; today's forecasts beside how past ones did against the simple rules; ideas with both judges' answers and what happened next, including rejected ones; the experiments, days left, versions and rounds tried, any lean; the judges' practice score; trades closed early today and why; lessons, each marked "not proven"; "gain not holding" where it applies; AI cost today and this month. No scripts and no outside resources. All text escaped.
 
@@ -629,8 +679,8 @@ def test_the_page_says_why_the_money_is_in_cash(): ...
 **Files:** Create `loop/recheck.py`. Test: `tests/test_loop_recheck.py`
 
 **Interfaces:**
-- Produces: `recheck(records: list[dict], market) -> list[str]` (differences, empty when all agree) and `acceptance(records, now) -> dict` with one entry per line of §10 step 1 and `first_clean_day`.
-- `recheck` reads only raw records and prices, imports nothing from `grading`, `follow`, `skill_test` or `book`, and is written from the spec by someone who has not read them. It recomputes forecast grades, idea results and the account value.
+- Produces: `recheck(store, market, day) -> list[str]` (differences in plain English, empty when all agree; what was graded or closed in the ten days up to `day`) and `acceptance(store, now) -> dict` with one entry per line of §10 step 1 (`ok`, `text`) and `first_clean_day`.
+- `recheck` reads only `store.all(kind)` and prices, imports nothing from `grading`, `follow`, `gates`, `skill_test`, `book`, `trader` or `reviews`, and is written from the spec and the record table by someone who has not read them. It recomputes forecast grades, idea results and the account value.
 - In a real run `acceptance` also checks that the ledger's own time for each forecast is before 08:00 New York and within 60 seconds of the stored time.
 
 - [ ] **Step 1: Failing tests**
