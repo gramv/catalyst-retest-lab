@@ -707,11 +707,21 @@ def test_recheck_does_not_borrow_the_code_it_checks(): ...   # ast scan of impor
 
 ## Task 15: Running it
 
-**Files:** Create `loop/cli.py`, `docs/LEARNING-LOOP.md`. Modify `src/catalyst_lab/cli.py` (a `loop` branch like `history-test`), `src/catalyst_lab/cloud_entry.py` (component `loop`), `.railway/railway.ts` (service `loop`, and a switch that deploys only the database, the loop and the backups while the old engine stays parked), `README.md` (a short pointer). Test: `tests/test_loop_cli.py`, plus the existing cloud tests.
+**Files:** Create `loop/cli.py`, `docs/LEARNING-LOOP.md`. Modify `src/catalyst_lab/cli.py` (a `loop` branch like `history-test`), `src/catalyst_lab/cloud_entry.py` (components `loop` and `parked`), `src/catalyst_lab/cloud_runtime.py` and `cloud_config.py` (the ops service while the old engine is parked), `.railway/railway.ts`, `README.md` (a short pointer). Test: `tests/test_loop_cli.py`, plus the existing cloud tests.
 
-**Interfaces:**
-- Produces: `catalyst-lab loop serve | tick | status | acceptance | recheck | rehearse`. `serve` holds `store.alone()`, starts the hourly thread and the morning thread, each guarded so one failure is recorded and retried, and serves the page. `tick` counts as touched by a person. `rehearse --days N` runs the whole loop in memory with real past prices and made-up AI answers, prints what happened and labels everything as a rehearsal.
-- A ledger started by a rehearsal can never be used by `serve`, and the scripted stand-in can never be used outside a rehearsal.
+**The commands** (`catalyst-lab loop ...`, private settings from the environment)
+- `serve`: checks the settings, refuses any broker key or old engine secret by name, checks that the ledger is there and new enough, holds `store.alone()` (a second one stops with a clear message), refuses a ledger that a rehearsal started, then runs the hours thread, the morning thread and the page. Each thread wakes every minute. An error in one is logged by its short name, shown on the page and tried again; it never stops the other one. A stop signal lets a running write finish.
+- `tick`: one pass of the hour and the morning, counted as touched by a person. Refused while `serve` runs.
+- `status`: today's steps in plain words. `acceptance`: the ten-day test. `recheck`: the separate calculation for the last ten days. These three only read.
+- `rehearse --days N [--start YYYY-MM-DD]`: the whole loop in memory, with real past prices, a clock that jumps from one due minute to the next and made-up AI answers. It prints what happened each day and says "rehearsal, made-up answers" on every line of its summary. `--page` serves the page from it afterwards, labelled as a rehearsal. It never touches a ledger.
+- No command can answer a request to the owner.
+- The Anthropic client is made here, only when a seat in the settings needs it and `ANTHROPIC_API_KEY` is set: `max_retries=0` and a timeout of ten minutes. Without a key the seat is "not set up" and everything else runs.
+
+**Where it runs** (Railway, the project's present host)
+- `.railway/railway.ts` gets a service `loop` (one copy, no overlap, `/health`, the `catalyst_risk` connection by reference, `LOOP_OWNER_PASSPHRASE`, `LOOP_SEATS_JSON` and `ANTHROPIC_API_KEY` kept with `preserve()`), and one constant, `OLD_ENGINE_PARKED = true`.
+- Leaving a service out of that file deletes it with its secrets and its disk. So a parked `trader` and `jobs` stay in the file and only start `cloud_entry parked`, which says so and ends with 0. No broker or old AI call is made. The public page stays as it is, without a "next run".
+- `ops` keeps the backups, the audit checkpoints and the disk alarms. While the old engine is parked it asks the loop's `/health` instead of the trader's status (`CLOUD_ENGINE_PARKED=1`), alarms when the loop does not answer, and does not ask for the old nightly scorecard.
+- With `OLD_ENGINE_PARKED = false` the file means exactly what it means today, plus the loop. The existing tests run that way.
 
 - [ ] **Step 1: Failing tests**
 
@@ -721,6 +731,10 @@ def test_serve_refuses_any_broker_key_in_its_environment(): ...
 def test_a_crash_in_the_morning_thread_does_not_stop_the_hours(): ...
 def test_made_up_answers_cannot_enter_a_real_ledger(): ...
 def test_no_command_can_answer_a_request(): ...
+def test_without_a_key_the_steady_part_still_runs(): ...
+def test_a_rehearsal_of_three_days_runs_from_start_to_end(): ...
+def test_parking_the_old_engine_keeps_its_secrets_and_disks(): ...
+def test_parked_ops_backs_up_and_watches_the_loop(): ...
 ```
 
 - [ ] **Step 2:** Run, expect failure. **Step 3:** Implement. **Step 4:** Run the whole suite (`./run pytest -q`) and compare with the starting point: 8 failures and 11 errors existed before this work; add none.
