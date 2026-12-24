@@ -1,4 +1,5 @@
-"""Made-up AI answers for rehearsals and tests: no network, no key and no cost.
+"""Made-up AI answers for rehearsals and tests: no network, no key and no cost. And ``Rehearsal``,
+the whole loop on the prices of past days, in memory and without waiting.
 
 Every answer is built from what the request itself holds, so it passes the same checks as a real
 one. Nothing in it is an opinion: chance picks the coins and the answers. The same request always
@@ -8,19 +9,65 @@ gets the same answer, so a rehearsal can be repeated.
 import json
 import random
 import re
+from bisect import bisect_left
+from collections.abc import Iterator
+from datetime import date, datetime, time, timedelta
 from decimal import Decimal
 
+from catalyst_lab.history_bars import HistoryBarError
+from catalyst_lab.loop.days import NEW_YORK, loop_day, run_time
+from catalyst_lab.loop.desk import Desk
+from catalyst_lab.loop.engine import Loop, MorningFailed
 from catalyst_lab.loop.gates import JUDGES, QUESTIONS
 from catalyst_lab.loop.lessons import FEATURES, PARTS, SAYS
+from catalyst_lab.loop.market import CoinbaseMarket, MarketDown
+from catalyst_lab.loop.page import (
+    OUTCOME_WORDS,
+    _at_risk,
+    _change,
+    _coin,
+    _dated,
+    _dollars,
+    _listed,
+    _percent,
+    _price,
+    _step_words,
+    page_data,
+)
 from catalyst_lab.loop.practice import mistakes
-from catalyst_lab.loop.rules import AHEAD_DAYS, COINS, IDEA_TYPES, STEADY_COINS
-from catalyst_lab.loop.seats import Page, SeatReply, SeatRequest
+from catalyst_lab.loop.recheck import recheck
+from catalyst_lab.loop.reviews import version_approved
+from catalyst_lab.loop.rules import (
+    AHEAD_DAYS,
+    COINS,
+    HOUR_GRACE_MINUTES,
+    IDEA_TYPES,
+    PRACTICE_PAIRS,
+    STEADY_COINS,
+)
+from catalyst_lab.loop.scan import long_date
+from catalyst_lab.loop.seats import (
+    PROMPTS,
+    Page,
+    ScriptedSeat,
+    SeatReply,
+    SeatRequest,
+    version_id,
+)
+from catalyst_lab.loop.settings import SEATS
+from catalyst_lab.loop.store import MemoryStore
+from catalyst_lab.loop.unlocks import SLUGS
+from catalyst_lab.regime_gate import MacroCalendar
 
 BLOCK = re.compile(r"<data>\n(.*?)\n</data>", re.DOTALL)
 UNLOCK_DAY = re.compile(r"next (\d{4}-\d{2}-\d{2})")
 HOLD_DAYS = AHEAD_DAYS - 1  # Every release on the sheet then falls inside the holding time.
 LEAST_SHOWN = Decimal("0.10")  # Percent, or millions of dollars.
 NEEDED = ("price", "vol90", "dvol30", "high20", "reading")  # The numbers a made-up idea uses.
+DAY = timedelta(days=1)
+OFTEN = timedelta(minutes=5)  # Between two looks at the clock while the morning runs.
+MORNING = time(7, 5), time(9, 35)  # In New York. Later in the day only the hours count.
+MARGIN = timedelta(days=20)  # Read beyond what is asked for first, so that once is enough.
 
 
 def made_up(request: SeatRequest) -> dict | SeatReply:
@@ -165,3 +212,209 @@ def _share(percent) -> Decimal:
 def _times(price, factor) -> str:
     """Six digits are enough for a made-up price, and never "1.2E-7"."""
     return format(Decimal(f"{price * Decimal(factor):.6g}"), "f")
+
+
+# --- A rehearsal ----------------------------------------------------------------------------------
+
+
+class PastCandles:
+    """Reads each coin's past from Coinbase once, and answers from memory after that. It takes the
+    place of ``CoinbaseCandleReader``."""
+
+    def __init__(self, reader, until: datetime):
+        self._reader, self._until, self._kept = reader, until, {}
+        self.problem = None  # The code of the latest read, if it failed.
+
+    def bars(self, symbol, start, end, timeframe, *, pause):
+        since, times, rows = self._kept.get((symbol, timeframe), (self._until, [], []))
+        if start < since:
+            since, self.problem = start - MARGIN, None
+            try:
+                rows = self._reader.bars(symbol, since, self._until, timeframe, pause=pause)
+            except HistoryBarError as error:
+                self.problem = str(error)
+                raise
+            times = [datetime.fromisoformat(row["t"]) for row in rows]
+            self._kept[symbol, timeframe] = since, times, rows
+        return rows[bisect_left(times, start):bisect_left(times, end)]
+
+
+class Rehearsal:
+    """The real loop with past prices, a clock that jumps from one due minute to the next and
+    made-up answers. Everything stays in memory. Call ``run`` for each day, in order."""
+
+    def __init__(self, first: date, last: date, reader):
+        self.at = run_time(first)
+        self.store, self.failed = MemoryStore(), {}  # What went wrong today: words -> first time.
+        self._past = PastCandles(reader, run_time(last + DAY))
+        self.market = CoinbaseMarket(self._past, self.now)
+        seats = {name: ScriptedSeat(made_up) for name in SEATS}
+        self.versions = {name: version_id(seat.config, PROMPTS[name])
+                         for name, seat in seats.items()}
+        self._let_the_judges_pass(self.at - DAY)
+        desk = Desk(self.store, seats, self.now, lambda seat, version: version_approved(
+            self.store, seat, version))
+        self._loop = Loop(self.store, self.market, desk, self.versions, None,
+                          MacroCalendar.load(), self.now, Decimal(100_000), rehearsal=True)
+
+    def now(self) -> datetime:
+        return self.at
+
+    def _let_the_judges_pass(self, at):
+        """As if both had done the mistake test: without it no idea gets any paper money."""
+        for seat in JUDGES:
+            for n in range(1, PRACTICE_PAIRS + 1):
+                for memo, caught, false_alarm in (("a", True, None), ("b", None, False)):
+                    version = self.versions[seat]
+                    self.store.put(
+                        "LOOP_PRACTICE_ANSWER", f"loop:practice:{n}:{memo}:{seat}:{version}",
+                        {"n": n, "memo": memo, "seat": seat, "version": version,
+                         "answer": "reject", "errors": [], "caught": caught,
+                         "false_alarm": false_alarm}, at)
+
+    def run(self, day: date) -> None:
+        """One day of the loop. ``MarketDown`` ends the rehearsal: a price that is missing now
+        will not come later."""
+        nothing = {coin: {"slug": slug, "error": None, "unlocks": []}
+                   for coin, slug in SLUGS.items()}
+        self.store.put("LOOP_UNLOCKS", f"loop:unlocks:{day}",
+                       {"source": "none: a rehearsal", "coins": nothing}, run_time(day))
+        self.failed = {}
+        for self.at in _due_minutes(day):
+            self._loop.hourly()
+            try:
+                self._loop.morning("timer")
+            except MorningFailed as error:
+                self.failed.setdefault(failed_words(error), self.at)
+            if self._past.problem:
+                raise MarketDown(self._past.problem)
+
+    def told(self, day: date) -> list[str]:
+        """What the day brought, in plain words. Call it right after ``run``."""
+        data = page_data(self.store, self.at, self.versions)
+        return [long_date(day), *(f"  {_dated(line)}" for line in (
+            *_steps_told(data["steps"]),
+            *(f"Went wrong from {_clock(at)} on: {what}." for what, at in self.failed.items()),
+            *(f"The separate check found: {text}" for text in data["differences"]),
+            *_ideas_told(self.store, day), *_trades_told(self.store, day),
+            *(f"At {_clock(note['at'])}: {note['text']}"
+              for note in reversed(data["hour"]["notes"])),
+            *_results_told(self.store, day), _account_told(data["money"])))]
+
+    def summary(self, first: date, last: date) -> list[str]:
+        """The end of the story. Every line says that the answers were made up."""
+        done, fills = self.store.all("LOOP_DONE"), self.store.all("LOOP_FILL")
+        ideas = [idea for memo in self.store.all("LOOP_MEMO") for idea in memo["ideas"]]
+        bought = [fill for fill in fills if fill["part"] == "ideas" and fill["side"] == "buy"]
+        money = page_data(self.store, self.at, self.versions)["money"]
+        # The last check looks back ten days. What it no longer sees was told on its own day.
+        found = dict.fromkeys(text for check in (
+            *self.store.all("LOOP_RECHECK"),
+            {"differences": recheck(self.store, self.market, last)})
+            for text in check["differences"])
+        return [f"Rehearsal, made-up answers: {line}" for line in (
+            f"Days from {_long(first)} to {_long(last)}: {(last - first).days + 1}. "
+            f"Complete: {sum(record['complete'] for record in done)}.",
+            f"Ideas written: {len(ideas)}. Ideas bought: {len(bought)}. "
+            f"Trades in all: {len(fills)}.",
+            f"The account went from {_dollars(money['start_cash'])} to "
+            f"{_dollars(money['value'], cents=True)}. The steady part: "
+            f"{_change(money['steady_gain'])}. Ideas: {_change(money['ideas_gain'])}.",
+            *(found or ["The separate check agrees with every grade, trade and result."]),
+            "Prices were real. Chance picked every forecast, idea and answer, so no result here "
+            "says anything about skill.",
+            "Both judges were treated as if they had passed the mistake test, so that ideas "
+            "could get paper money.",
+            "The dates of coin unlocks were left out.")]
+
+
+def _due_minutes(day: date) -> Iterator[datetime]:
+    at, end = run_time(day) + OFTEN, run_time(day + DAY)
+    while at < end:
+        first, last = MORNING
+        if at.minute == HOUR_GRACE_MINUTES or first <= at.astimezone(NEW_YORK).time() <= last:
+            yield at
+        at += OFTEN
+
+
+def words(name) -> str:
+    """A step's name in words. ``morning`` puts the day before the last step of an earlier day."""
+    return _step_words(name.partition(":")[2] if name[0].isdigit() else name)
+
+
+def failed_words(failed: MorningFailed) -> str:
+    """The steps that went wrong and the kinds of error. Never the text of one."""
+    return "; ".join(dict.fromkeys(f"{words(name)} ({type(error).__name__})"
+                                   for name, error in failed.errors.items()))
+
+
+def _clock(at) -> str:
+    return f"{at.astimezone(NEW_YORK):%H:%M}"
+
+
+def _steps_told(steps):
+    def named(*states):
+        return [step for step in steps if step["state"] in states]
+
+    yield f"Done: {', '.join(step['name'] for step in named('done')) or 'nothing'}."
+    late = named("missed", "due", "later")
+    yield f"Missed: {'' if late else 'nothing.'}" + " ".join(
+        f"{step['name']}.{step['reason'] and f' {step['reason']}'}" for step in late)
+    if idle := named("not needed", "not set up"):
+        yield f"Not needed: {', '.join(step['name'] for step in idle)}."
+
+
+def _of_day(records, day, field=None) -> list[dict]:
+    return [record for record in records if day == loop_day(
+        datetime.fromisoformat(record[field]) if field else record["_at"])]
+
+
+def _ideas_told(store, day):
+    for memo in _of_day(store.all("LOOP_MEMO"), day):
+        yield f"Ideas in the memo: {len(memo['ideas'])}. Why today: {' '.join(memo['reasons'])}"
+    for made in _of_day(store.all("LOOP_DECISION"), day):
+        if not made["gates"]:
+            yield (f"Idea, {_coin(made['coin'])}: it was incomplete, so it was not judged and "
+                   "does not count.")
+            continue
+        said = _listed(f"{who.lower()} said {made['answers'][seat] or 'nothing'}"
+                       for seat, who in JUDGES.items())
+        stopped = " ".join(gate["reason"] for gate in made["gates"] if not gate["ok"])
+        yield f"Idea, {_coin(made['coin'])}: {said}. " + (
+            f"No money now. {stopped}" if stopped else "Every check passed.")
+
+
+def _trades_told(store, day):
+    trades = _of_day(store.all("LOOP_FILL"), day, "at")
+    if not trades:
+        yield "Trades: none."
+    for fill in trades:
+        price = Decimal(fill["price"])
+        yield (f"Trade at {_clock(datetime.fromisoformat(fill['at']))}: "
+               f"{'bought' if fill['side'] == 'buy' else 'sold'} "
+               f"{_dollars(Decimal(fill['qty']) * price)} of {_coin(fill['coin'])} at "
+               f"{_price(price)}, cost {_dollars(Decimal(fill['cost']), cents=True)}. "
+               f"{fill['reason']}")
+
+
+def _results_told(store, day):
+    for ended in _of_day(store.all("LOOP_FOLLOWED"), day):
+        result = "" if ended["result"] is None else f" It {_at_risk(ended['result'])}."
+        yield (f"Result, {ended['idea_id']}: "
+               f"{OUTCOME_WORDS[ended['status']]}{result}")
+    for grade in _of_day(store.all("LOOP_GRADE"), day):
+        right = "no price to grade it" if grade["score"] is None else \
+            f"right {_percent(grade['score'], 1)} of the time"
+        yield (f"{_step_words('forecast:' + grade['arm'])} of {grade['day']}, {grade['horizon']} "
+               f"day{'s' if grade['horizon'] > 1 else ''}: {right}.")
+
+
+def _account_told(money) -> str:
+    today = "" if money["today"] is None else f" Since the morning: {_change(money['today'])}."
+    return (f"Account: {_dollars(money['value'], cents=True)}, with {_dollars(money['cash'])} in "
+            f"cash, {_dollars(money['steady'])} in the steady part and {_dollars(money['ideas'])} "
+            f"in ideas.{today}")
+
+
+def _long(day) -> str:
+    return f"{day.day} {day:%B %Y}"
