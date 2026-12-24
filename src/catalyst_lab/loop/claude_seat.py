@@ -18,6 +18,7 @@ from catalyst_lab.loop.seats import (
     SeatError,
     SeatReply,
     SeatRequest,
+    address,
     reserved_cost,
 )
 from catalyst_lab.loop.settings import SeatConfig
@@ -208,9 +209,18 @@ def _pages(replies, data) -> tuple[Page, ...]:
             title = document.get("title") or result.get("title")
             before = found.get(url, Page(url, "", None))
             found[url] = Page(url, title or before.title, text[:PAGE_TEXT] if text else before.text)
-    said = json.dumps(data, ensure_ascii=False)
-    ranked = sorted(found.values(), key=lambda page: (page.url not in said, page.text is None))
+    named = {address(text) for text in _texts(data)}
+    ranked = sorted(found.values(),
+                    key=lambda page: (address(page.url) not in named, page.text is None))
     return tuple(ranked[:MAX_PAGES])
+
+
+def _texts(value):
+    if isinstance(value, dict | list):
+        for inner in value.values() if isinstance(value, dict) else value:
+            yield from _texts(inner)
+    else:
+        yield value
 
 
 def _results(value):

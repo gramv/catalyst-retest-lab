@@ -31,6 +31,7 @@ DAY = timedelta(days=1)
 READING_DAYS = max(*AVERAGES, *LOOKBACKS) + 1
 HISTORY_DAYS = READING_DAYS + 1  # One more, for yesterday's reading.
 DIGITS = 6
+SHEET_PARTS = ("coins", "market", "calendar")  # Where a fact can be found.
 
 
 def build_facts(day: date, now: datetime, market: Market, unlocks: UnlockBook,
@@ -142,3 +143,15 @@ def _round(value):
 
 def _plain(price):
     return format(price, "f")  # Never "1.2E-7".
+
+
+def fact_at(facts: dict, path: str) -> str | float | bool | None:
+    """What the sheet holds at a place such as "coins.SOL.ret28" or "calendar.next_14_days.0.date".
+    None when there is no such place, or nothing is known there."""
+    steps = path.split(".") if isinstance(path, str) else [None]
+    value = facts if steps[0] in SHEET_PARTS else None
+    for step in steps:
+        if isinstance(value, list):
+            value = {str(place): item for place, item in enumerate(value)}
+        value = value.get(step) if isinstance(value, dict) else None
+    return None if isinstance(value, dict | list) else value

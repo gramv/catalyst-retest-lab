@@ -108,6 +108,10 @@ PRACTICE_PAIRS = 24
 PRACTICE_CATCHES = 17
 PRACTICE_FALSE_ALARMS = 5
 
+# --- The judges' three fixed questions (section 14) -------------------------------------------
+NEW_LISTING_DAYS = 30
+BINANCE_NOTICE_DAYS = 7
+
 # --- The owner and the ten-day test (sections 8, 10 and 16) -----------------------------------
 ASK_DAYS = 14
 ASK_AGAIN_DAYS = 28  # Builder's choice: how long a clear "no" stands before the same question.

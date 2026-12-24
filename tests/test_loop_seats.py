@@ -456,7 +456,8 @@ def test_long_pages_are_cut_and_the_pages_the_answer_names_are_kept_first():
               "additionalProperties": False}
     reply, _ = ask(message(*search(1, *hits),
                            *fetch(2, "https://b.test", "Long", "x" * (PAGE_TEXT + 1)),
-                           text(json.dumps({"url": named}))), web=True, schema=schema)
+                           text(json.dumps({"url": named.rstrip("/") + "?utm_source=x"}))),
+                   web=True, schema=schema)
     assert len(reply.pages) == MAX_PAGES
     assert [page.url for page in reply.pages[:3]] == [named, "https://b.test", hits[0]["url"]]
     assert len(reply.pages[1].text) == PAGE_TEXT
