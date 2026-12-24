@@ -27,6 +27,9 @@ measurement, risk limits, sizing, execution and scorecards are shared; you write
 - **A paper engine.** A promoted strategy trades an Alpaca **paper** account behind a risk gate:
   every order needs a committed, unexpired, exact-request authorization that can be used once.
   Stops sit at the broker. Every decision is an audited event.
+- **A learning loop, with simulated money only.** Every morning an AI scanner forecasts 33 coins,
+  two AI judges try to reject its trading ideas, and code buys, sells and grades everything in a
+  simulated account. How to run or rehearse it: [docs/LEARNING-LOOP.md](docs/LEARNING-LOOP.md).
 - **Optional AI.** The project also runs research agents and an AI judge (Jev, via TypeSafe) in
   its own reference deployment. You do not need either: `NO_AI_MODE_V1` runs mechanical
   plug-ins with code-only exits.
@@ -241,6 +244,7 @@ strategy: [docs/FIRST-STRATEGY.md](docs/FIRST-STRATEGY.md). Every setting you ch
 | `src/catalyst_lab/history_test.py` | The history tester (walk-forward, deflated Sharpe, PBO) |
 | `src/catalyst_lab/strategy_shadow.py` | The shadow runner |
 | `src/catalyst_lab/managed_*.py`, `risk_*.py` | The paper engine and the risk gate |
+| `src/catalyst_lab/loop/` | The learning loop ([guide](docs/LEARNING-LOOP.md)) |
 | `src/catalyst_lab/local_stack.py`, `compose.yaml` | The one-command local stack |
 | `src/catalyst_lab/migrations/` | Numbered schema migrations |
 | `scripts/readme_charts.py` | Redraws the research charts in `docs/images/` from a study's output files |

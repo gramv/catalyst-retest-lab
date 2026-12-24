@@ -230,6 +230,22 @@ def test_the_research_schedule_is_read_from_its_variable(er, monkeypatch, capsys
     assert "EXPERIMENT_RESEARCH_SCHEDULE_JSON" in capsys.readouterr().err
 
 
+def test_the_parked_setting_is_one_or_absent(er, monkeypatch, capsys):  # noqa: F811
+    captured = {}
+    monkeypatch.setattr(experiment_page, "create_experiment_app",
+                        lambda url, **kwargs: captured.update(kwargs) or "app")
+    monkeypatch.setattr("uvicorn.run", lambda app, **kwargs: None)
+    environ = {"EXPERIMENT_DATABASE_URL": public_url(er.database_url)}
+    for extra, parked in (({}, False), ({"EXPERIMENT_ENGINE_PARKED": "1"}, True)):
+        experiment_page.main([], environ={**environ, **extra})
+        assert captured["parked"] is parked
+    for wrong in ("0", "true", ""):  # Never guessed: a wrong word could announce a run.
+        with pytest.raises(SystemExit) as exited:
+            experiment_page.main([], environ={**environ, "EXPERIMENT_ENGINE_PARKED": wrong})
+        assert exited.value.code == 2
+        assert "EXPERIMENT_ENGINE_PARKED" in capsys.readouterr().err
+
+
 @pytest.mark.parametrize("environ,expected", [({"PORT": "9123"}, 9123), ({}, DEFAULT_PORT),
                                               ({"PORT": ""}, DEFAULT_PORT)])
 def test_the_port_defaults_to_the_port_variable_else_8080(environ, expected):
@@ -602,6 +618,42 @@ def test_the_demo_dashboard(er, demo):  # noqa: F811
     assert len(feed) == (20 if reviewed else 19) and feed[0]["actor"] == "JEV"
     assert any(item["repeats"] > 1 for item in feed)  # a trade's holds are one line
     assert [item["at"] for item in feed] == sorted((item["at"] for item in feed), reverse=True)
+
+
+def planned_runs(value, path=""):
+    """Every place in the document that names a coming run or the times of the runs."""
+    items = value.items() if isinstance(value, dict) else \
+        enumerate(value) if isinstance(value, list) else ()
+    for key, item in items:
+        here = f"{path}/{key}"
+        if str(key).startswith(("next_run", "next_full_run", "schedule")) and item is not None:
+            yield here
+        yield from planned_runs(item, here)
+
+
+def test_a_parked_engine_announces_no_next_run_and_old_picks_stay_expired(er):  # noqa: F811
+    """The schedule still says how long the last picks were good for. Without it they would read
+    "No entry yet", as if one could still be bought."""
+    build_demo_experiment(ExperimentLedger(er.database_url),
+                          datetime.now(UTC) - timedelta(days=3))
+    pages = {}
+    for parked in (False, True):
+        with client(er, parked=parked) as c:
+            data = c.get("/api/public/experiment").json()
+            assert list(planned_runs(embedded(c.get("/").text))) == list(planned_runs(data))
+            assert c.get("/api/public/experiment/agents").json()["agents"] == data["agents"]
+        pages[parked] = data["agents"]
+    assert list(planned_runs(pages[True])) == []
+    assert list(planned_runs(pages[False])) == ["/research/0/next_run_at", "/schedule",
+                                                "/schedule/next_run_at"]
+    for agents in pages.values():
+        waiting = {(p["status"], p["status_text"]) for p in agents["cycle"]["picks_list"]
+                   if p["jev"] == "SELECTED" and p["trade_no"] is None}
+        assert waiting == {("EXPIRED", "Expired")} and agents["cycle"]["live"] is False
+    # Nothing else about the agents changes.
+    running = {**pages[False], "schedule": None,
+               "research": [{**card, "next_run_at": None} for card in pages[False]["research"]]}
+    assert pages[True] == running
 
 
 def test_failed_reviews_fold_and_a_protective_decisions_zero_equity_is_unknown(er, demo):  # noqa: F811

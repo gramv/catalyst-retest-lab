@@ -1127,6 +1127,7 @@ DATABASE_SIZE_HIGH_BYTES = 3 * 10**9
 OPS_VOLUME_LOW_ALARM = "OPS_VOLUME_LOW"
 OPS_VOLUME_MIN_FREE_PERCENT = 20  # Of the ops volume's total: the backups and checkpoints.
 LEDGER_CHECK_FAILED_ALARM = "LEDGER_CHECK_FAILED"
+LEARNING_LOOP_NOT_RUNNING_ALARM = "LEARNING_LOOP_NOT_RUNNING"
 
 
 def scorecard_due_day(now):
@@ -1136,19 +1137,27 @@ def scorecard_due_day(now):
     return (now.astimezone(UTC) - LEARNING_JOBS_DUE_AFTER).date() - timedelta(days=1)
 
 
-def ledger_alarms(section):
+def ledger_alarms(section, *, scorecard=True):
     """The ops watchdog's ledger check, read as catalyst_app: LEARNING_JOBS_MISSED while the due
     day's ``DAILY_SCORECARD_V1`` (``scorecard_due_day``) is not recorded, DATABASE_SIZE_HIGH
     while ``pg_database_size`` of the ledger is at least 3 GB. A fact that could not be read
-    fails closed as LEDGER_CHECK_FAILED: unknown, never healthy."""
+    fails closed as LEDGER_CHECK_FAILED: unknown, never healthy. ``scorecard`` is False while
+    the old engine is parked: its nightly jobs then record nothing."""
     section = section if isinstance(section, dict) else {}
     recorded, size = section.get("scorecard_recorded"), section.get("database_bytes")
-    alarms = [LEARNING_JOBS_MISSED_ALARM] if recorded is False else []
+    alarms = [LEARNING_JOBS_MISSED_ALARM] if scorecard and recorded is False else []
     if type(size) is int and size >= DATABASE_SIZE_HIGH_BYTES:
         alarms.append(DATABASE_SIZE_HIGH_ALARM)
-    if type(recorded) is not bool or type(size) is not int or size < 0:
+    if (scorecard and type(recorded) is not bool) or type(size) is not int or size < 0:
         alarms.append(LEDGER_CHECK_FAILED_ALARM)
     return alarms
+
+
+def learning_loop_alarms(health):
+    """LEARNING_LOOP_NOT_RUNNING unless the learning loop's ``/health`` said ``{"ok": true}``:
+    it does not answer, or its timer has stopped. Asked only while the old engine is parked."""
+    running = isinstance(health, dict) and health.get("ok") is True
+    return [] if running else [LEARNING_LOOP_NOT_RUNNING_ALARM]
 
 
 def ops_volume_alarms(section):

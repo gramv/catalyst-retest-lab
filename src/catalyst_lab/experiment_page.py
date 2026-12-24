@@ -11,6 +11,8 @@ Configuration (environment):
 * ``EXPERIMENT_RESEARCH_SCHEDULE_JSON`` (optional): the research schedule, in the engine's
   ``MANAGED_RESEARCH_SCHEDULE_JSON`` format, for the "next run" figure; default daily 08:00
   America/New_York (the owner's decision of 2026-09-26).
+* ``EXPERIMENT_ENGINE_PARKED`` (optional): ``1`` while the old engine is parked. No research run
+  will start then, so the page names no next run. Anything else is refused.
 
 Paper only and read-only. The service holds no broker or Jev/TypeSafe key, never calls an
 exchange, and refuses to start when any ``APCA_*`` variable or ``TYPESAFE_API_KEY`` is present
@@ -58,6 +60,7 @@ GZIP_MIN_BYTES = 1024
 STALE_LIMIT_SECONDS = 300
 DEFAULT_PORT = 8080
 SCHEDULE_ENV = "EXPERIMENT_RESEARCH_SCHEDULE_JSON"
+PARKED_ENV = "EXPERIMENT_ENGINE_PARKED"
 STATIC = Path(__file__).with_name("static")
 FONTS = STATIC / "fonts"  # IBM Plex Sans and Mono (SIL Open Font License 1.1, OFL.txt).
 FONT_FILES = {"IBMPlexSans-Regular.woff2", "IBMPlexSans-Medium.woff2",
@@ -163,11 +166,11 @@ class ReportCache:
 
 def create_experiment_app(database_url, *, title=None, fixture_data=False, schedule=None,
                           cache_seconds=CACHE_SECONDS, environ=None, clock=None,
-                          monotonic=time.monotonic, market=None):
+                          monotonic=time.monotonic, market=None, parked=False):
     """The public dashboard app. ``fixture_data`` is for tests and screenshots only;
     ``schedule`` is a ``research_schedule.ResearchSchedule`` or its constructor keywords;
     ``market`` a ``public_market.PublicMarketData`` (None: no public market data; ``main``
-    passes the real one)."""
+    passes the real one). ``parked``: the old engine is parked, so no next run is named."""
     refuse_trading_credentials(os.environ if environ is None else environ)
     if not isinstance(database_url, str) or not database_url.strip():
         raise ExperimentRefused("EXPERIMENT_DATABASE_URL_REQUIRED")
@@ -180,6 +183,10 @@ def create_experiment_app(database_url, *, title=None, fixture_data=False, sched
             snapshot = read_snapshot(conn, schedule)
         document = build_dashboard(snapshot, title=title, fixture_data=fixture_data,
                                    schedule=schedule)
+        if parked:  # Built with the schedule: it says that the last picks have expired.
+            document["agents"]["schedule"] = None
+            for card in document["agents"]["research"]:
+                card["next_run_at"] = None
         try:  # Public market data only adds; any failure leaves the ledger's figures.
             enrich(document, market, clock())
         except Exception:  # noqa: BLE001
@@ -357,10 +364,15 @@ def main(argv=None, environ=None):
             print(f"Refusing to start: {SCHEDULE_ENV} is not a valid research schedule",
                   file=sys.stderr)
             raise SystemExit(2) from None
+    parked = environ.get(PARKED_ENV)
+    if parked not in {None, "1"}:
+        print(f"Refusing to start: {PARKED_ENV} must be 1 or absent", file=sys.stderr)
+        raise SystemExit(2)
     from catalyst_lab.public_market import PublicMarketData
 
     app = create_experiment_app(url, title=environ.get("EXPERIMENT_TITLE"), schedule=schedule,
-                                environ=environ, market=PublicMarketData())
+                                environ=environ, market=PublicMarketData(),
+                                parked=parked is not None)
     import uvicorn
 
     uvicorn.run(app, host=args.host, port=args.port, proxy_headers=True,

@@ -5,8 +5,11 @@ This process is not root, so the root branch is exercised with injected function
 """
 
 import os
+import socket
 import stat
+import subprocess
 import sys
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -21,10 +24,56 @@ def test_components_map_to_fixed_argv_without_a_shell():
     assert cloud_entry.command(["provision", "initial"])[1] == [
         sys.executable, "-m", "catalyst_lab.cloud_provision", "initial"]
     assert cloud_entry.command(["provision", "rotate-passwords"])[1][-1] == "rotate-passwords"
+    assert cloud_entry.command(["loop"]) == ("loop", [
+        sys.executable, "-m", "catalyst_lab.loop.cli", "serve", "--host", "::",
+        "--port", "8080"])
+
+
+def test_the_guide_names_the_loops_real_start_command():
+    guide = Path(__file__).resolve().parents[1] / "docs" / "LEARNING-LOOP.md"
+    words = " ".join(["python", *cloud_entry.command(["loop"])[1][1:]])
+    assert f"`{words}`" in guide.read_text()
+
+
+ADDRESS = """
+import sys, threading, time
+import httpx, uvicorn
+from fastapi import FastAPI
+from catalyst_lab.loop import cli
+
+args = cli._parser().parse_args(sys.argv[1:])
+app = FastAPI()
+app.get("/health")(lambda: {"ok": True})
+web = uvicorn.Server(cli._web(app, args))
+bound = cli._socket(web.config)
+threading.Thread(target=web.run, args=([bound],), daemon=True).start()
+while not web.started:
+    time.sleep(0.01)
+for host in ("127.0.0.1", "[::1]"):
+    url = f"http://{host}:{bound.getsockname()[1]}/health"
+    print(httpx.get(url, trust_env=False, timeout=5).json()["ok"])
+"""
+
+
+def test_the_loops_address_answers_on_ipv4_and_on_ipv6():
+    """The cloud's private network, where ops asks for /health, can be IPv6 only. This is the
+    address of the real start command, bound by the loop's own code, on a free port."""
+    try:
+        with socket.create_server(("::1", 0), family=socket.AF_INET6):
+            pass
+    except OSError:
+        pytest.skip("IPv6 is unavailable on this host")
+    words = cloud_entry.command(["loop"])[1][3:]
+    words[words.index("--port") + 1] = "0"
+    source = os.path.dirname(os.path.dirname(cloud_entry.__file__))
+    asked = subprocess.run([sys.executable, "-c", ADDRESS, *words], env={"PYTHONPATH": source},
+                           capture_output=True, text=True, timeout=60)
+    assert (asked.returncode, asked.stdout) == (0, "True\nTrue\n"), asked.stderr[-2000:]
 
 
 @pytest.mark.parametrize("argv", [[], ["web"], ["trader", "--port", "1"], ["provision"],
-                                  ["provision", "drop-everything"], ["ops", "extra"]])
+                                  ["provision", "drop-everything"], ["ops", "extra"],
+                                  ["loop", "tick"], ["parked", "extra"]])
 def test_anything_else_is_refused(argv, capsys):
     with pytest.raises(SystemExit) as exited:
         cloud_entry.command(argv)
@@ -84,6 +133,39 @@ def test_root_drops_then_execs_the_component_with_the_runtime_users_home(monkeyp
     cloud_entry.main(["provision", "initial"], execve=entry.execve, environ={"HOME": "/root"})
     assert [call[0] for call in entry.calls] == ["getpwuid", "drop", "exec"]
     assert entry.calls[-1][3] == {"HOME": "/nonexistent"}
+
+
+def test_the_loop_leaves_its_empty_disk_alone_and_never_runs_as_root(monkeypatch):
+    entry = RootEntry(monkeypatch)
+    environ = {"HOME": "/root", "PORT": "8080", "RAILWAY_VOLUME_MOUNT_PATH": "/data"}
+    cloud_entry.main(["loop"], execve=entry.execve, environ=environ)
+    assert [call[0] for call in entry.calls] == ["getpwuid", "drop", "exec"]
+    assert entry.calls[-1][3] == {**environ, "HOME": "/nonexistent"}
+
+
+def test_a_parked_service_drops_root_says_so_and_starts_nothing(monkeypatch, capsys):
+    entry = RootEntry(monkeypatch)
+    dropped = lambda: entry.calls.append(("drop", capsys.readouterr().out))  # noqa: E731
+    monkeypatch.setattr(cloud_entry, "drop_privileges", dropped)
+    assert cloud_entry.main(["parked"], execve=entry.execve,
+                            environ={"HOME": "/root", "CATALYST_STATE_DIR": "/data"}) is None
+    assert entry.calls == [("getpwuid", 10001), ("drop", "")]  # Nothing said before the drop.
+    assert capsys.readouterr().out == cloud_entry.PARKED + "\n"
+
+
+def test_a_parked_service_ends_with_zero_and_loads_nothing_else():
+    """The real process, with nothing in its environment but the path to the package."""
+    source = os.path.dirname(os.path.dirname(cloud_entry.__file__))
+    probe = ("import runpy, sys\nsys.argv = ['cloud_entry', 'parked']\n"
+             "runpy.run_module('catalyst_lab.cloud_entry', run_name='__main__')\n"
+             "print(sorted(n for n in sys.modules if n.startswith('catalyst_lab.')"
+             " or n in {'socket', 'psycopg', 'httpx', 'subprocess'}))")
+    for command, extra in ((["-m", "catalyst_lab.cloud_entry", "parked"], ""),
+                           (["-c", probe], "[]\n")):
+        ended = subprocess.run([sys.executable, *command], env={"PYTHONPATH": source},
+                               capture_output=True, text=True, timeout=30)
+        assert (ended.returncode, ended.stdout, ended.stderr) == (
+            0, cloud_entry.PARKED + "\n" + extra, "")
 
 
 @pytest.mark.parametrize("home", [None, "", "relative", "/root"])

@@ -1,10 +1,14 @@
 """Container entrypoint (package cloud): give the Railway volume to the runtime user, drop root.
 
-    python -m catalyst_lab.cloud_entry trader|ops|jobs
+    python -m catalyst_lab.cloud_entry trader|ops|jobs|loop
+    python -m catalyst_lab.cloud_entry parked    # a service of the old engine while it is parked
     python -m catalyst_lab.cloud_entry provision initial|rotate-passwords
     python -m catalyst_lab.cloud_entry provision migrate --expect-current N --target M \\
         --backup <reference>
     python -m catalyst_lab.cloud_entry backup    # the owner, in the ops shell (railway ssh)
+
+``parked`` drops root, prints one line and ends with 0. It reads no setting and starts nothing:
+the service only has to stay in .railway/railway.ts, which would otherwise delete it.
 
 ``backup`` (package cloud-migrate) is the owner's fresh backup before a guarded migration. The
 owner runs it with ``railway ssh --service ops``, whose shell is root; it drops to the ops
@@ -42,6 +46,12 @@ COMPONENTS = {
     "ops": ("catalyst_lab.cloud_runtime", ("ops",)),
     # The nightly learning cron (package learning-app): no volume, so no state directory.
     "jobs": ("catalyst_lab.cloud_runtime", ("jobs",)),
+    # The learning loop and the owner's page: its records are in the ledger. Its volume stays
+    # empty and root's (.railway/railway.ts says why it has one), so no state directory either.
+    # "::" like the trader: ops asks for its /health over the private network, which can be IPv6
+    # only.
+    "loop": ("catalyst_lab.loop.cli", ("serve", "--host", "::", "--port", "8080")),
+    "parked": (None, ()),  # Starts nothing.
     # The owner's fresh backup in the ops shell (package cloud-migrate). The running ops service
     # already prepared its state directory; this only drops root before it writes there.
     "backup": ("catalyst_lab.cloud_runtime", ("backup",)),
@@ -49,6 +59,7 @@ COMPONENTS = {
 }
 PROVISION_MODES = ("initial", "rotate-passwords")
 STATEFUL = ("trader", "ops")
+PARKED = "The old engine is parked. This service did nothing and has ended. Nothing is wrong."
 # ``provision migrate`` takes exactly these options in this order (.railway/railway.ts writes
 # them). The shapes repeat catalyst_lab.ledger_ops.BACKUP_REFERENCE: this module imports only
 # the standard library (tests/test_cloud_migrate.py keeps the copies equal).
@@ -160,6 +171,7 @@ def drop_privileges(*, uid=RUNTIME_UID, gid=RUNTIME_GID):
 
 
 def command(argv):
+    """``(component, argv)``; the argv is None for ``parked``, which starts nothing."""
     if not argv or argv[0] not in COMPONENTS:
         refuse("CLOUD_COMPONENT_REQUIRED")
     component, rest = argv[0], list(argv[1:])
@@ -172,7 +184,7 @@ def command(argv):
         if not (len(rest) == 1 and rest[0] in PROVISION_MODES) and not _migrate_arguments(rest):
             refuse("CLOUD_PROVISION_MODE_REQUIRED")
         args = rest
-    return component, [sys.executable, "-m", module, *args]
+    return component, [sys.executable, "-m", module, *args] if module else None
 
 
 def main(argv=None, *, execve=os.execve, environ=None):
@@ -186,6 +198,9 @@ def main(argv=None, *, execve=os.execve, environ=None):
                                     environ.get("RAILWAY_VOLUME_MOUNT_PATH", ""))
         drop_privileges()
         env["HOME"] = home  # Never root's: see the module docstring.
+    if child is None:
+        print(PARKED, flush=True)
+        return
     execve(child[0], child, env)
 
 

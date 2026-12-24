@@ -19,12 +19,16 @@ from types import SimpleNamespace
 import httpx
 import psycopg
 import pytest
+from fastapi.testclient import TestClient
 
 from catalyst_lab import cloud_provision, cloud_runtime, localdb
 from catalyst_lab.authorization import RiskRepository
 from catalyst_lab.execution import system_event
 from catalyst_lab.executor_lease import AccountExecutorLease
 from catalyst_lab.ledger_ops import LedgerOpsError
+from catalyst_lab.loop.page import create_loop_app
+from catalyst_lab.loop.settings import LoopSettings
+from catalyst_lab.loop.store import MemoryStore
 from catalyst_lab.managed_ops import verify_checkpoint
 from catalyst_lab.repository import Repository
 from tests import cloud_fixtures
@@ -497,6 +501,110 @@ def test_ops_alarms_on_a_missed_nightly_run_a_large_ledger_and_a_low_volume(
     assert len(checks) == calls
 
 
+class LoopServer(StatusServer):
+    """The learning loop's open ``/health``. ``status`` is its answer: a code and a body, or
+    None while nothing answers."""
+
+    def handler(self, request):
+        if request.url.host != "127.0.0.1":
+            return super().handler(request)
+        self.requests.append(request)
+        assert (request.method, request.url.path) == ("GET", "/health")
+        assert "authorization" not in request.headers  # The old engine's token stays here.
+        if self.status is None:
+            raise httpx.ConnectError("loop down")
+        code, body = self.status
+        return httpx.Response(code, content=body)
+
+
+def parked_loop(ledger, volume, places, answer, **extra):
+    loop, _ = loop_for(ledger, volume, places, None, CLOUD_ENGINE_PARKED="1", **extra)
+    server = LoopServer(answer)
+    loop.transport = server.transport
+    return loop, server
+
+
+def loop_health(alive):
+    """What the owner's page really answers while its timer runs, or after it stopped."""
+    app = create_loop_app(MemoryStore(), LoopSettings("unused"), {}, lambda: NOW,
+                          lambda: {"alive": alive, "problems": []})
+    response = TestClient(app).get("/health")
+    return response.status_code, response.content
+
+
+HEALTHY_LOOP = loop_health(alive=True)
+
+
+def test_parked_ops_backs_up_and_watches_the_loop(ledger, tmp_path, places):
+    volume = tmp_path / "volume"
+    loop, server = parked_loop(ledger, volume, places, HEALTHY_LOOP)
+    late = datetime(2026, 11, 20, 14, 0, tzinfo=UTC)  # No nightly run recorded a scorecard.
+    checks = []
+    real_check = loop.check_ledger
+    loop.check_ledger = lambda now: checks.append(now) or real_check(now)
+    first = loop.tick(late)
+    assert first["alarms"] == []
+    assert first["audit"]["result"] == "WRITTEN" and first["backup"]["result"] == "MATCH"
+    assert verify_checkpoint(volume / "audit-checkpoints")["valid"]
+    assert set(first["ledger"]) == {"checked_at", "database_bytes"}
+    assert first["ops_volume"] == {"total_bytes": 4 * 10**9, "free_bytes": 2 * 10**9}
+    assert len(server.requests) == 1
+    # One clear alarm, whatever is wrong with the loop, and none of the old engine's.
+    for step, answer in enumerate((None, loop_health(alive=False), (200, b'{"ok": false}'),
+                                   (503, b'{"ok": true}'), (200, b"[]"), (200, b"hello")), 1):
+        server.status = answer
+        assert loop.tick(late + timedelta(seconds=30 * step))["alarms"] == [
+            "LEARNING_LOOP_NOT_RUNNING"], answer
+    server.status = HEALTHY_LOOP
+    assert loop.tick(late + timedelta(minutes=4))["alarms"] == []
+    assert len(checks) == 1  # The ledger is still read every five minutes only.
+    assert loop.tick(late + timedelta(minutes=5))["alarms"] == [] and len(checks) == 2
+    assert json.loads((volume / "alarms.json").read_text())["scope"] == "CLOUD_OPS_WATCHDOG"
+
+
+def test_parked_ops_keeps_its_backup_disk_and_database_alarms(ledger, tmp_path, places,
+                                                              monkeypatch):
+    from catalyst_lab import managed_ops
+
+    def refuse(*args, **kwargs):
+        raise LedgerOpsError("BACKUP_DUMP_FAILED")
+
+    full = SimpleNamespace(total=10**9, used=9 * 10**8, free=10**8)
+    loop, _ = parked_loop(ledger, tmp_path / "volume", places, HEALTHY_LOOP,
+                          disk_usage=lambda path: full)
+    loop.backup = refuse
+    monkeypatch.setattr(managed_ops, "DATABASE_SIZE_HIGH_BYTES", 1)
+    assert loop.tick(NOW)["alarms"] == ["BACKUP_FAILED", "DATABASE_SIZE_HIGH", "OPS_VOLUME_LOW"]
+
+    class Unreachable:
+        def check_role(self):
+            raise psycopg.OperationalError("private-text")
+
+        connect = check_role
+
+    loop.audit_repository = Unreachable()
+    assert loop.tick(NOW + timedelta(hours=2))["alarms"] == [
+        "AUDIT_CHECKPOINT_FAILED", "BACKUP_FAILED", "LEDGER_CHECK_FAILED", "OPS_VOLUME_LOW"]
+
+
+def test_ops_starts_parked_and_refuses_any_other_value(ledger, tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    cluster, passwords = ledger
+    env = ops_env(tmp_path / "volume", CLOUD_ENGINE_PARKED="1",
+                  AUDIT_DATABASE_URL=cluster.url("catalyst_app",
+                                                 passwords["APP_DATABASE_PASSWORD"]),
+                  BACKUP_DATABASE_URL=cluster.url("catalyst_backup",
+                                                  passwords["BACKUP_DATABASE_PASSWORD"]))
+    assert cloud_runtime.ops({**env, "CLOUD_ENGINE_PARKED": "yes"}, verify_release=release) == 2
+    assert "REFUSED code=CLOUD_ENGINE_SETTING_INVALID CLOUD_ENGINE_PARKED" in (
+        capsys.readouterr().out)
+    server = LoopServer(None)
+    assert cloud_runtime.ops(env, verify_release=release, transport=server.transport,
+                             max_ticks=1) == 0
+    printed = capsys.readouterr().out
+    assert "old_engine=PARKED" in printed and "alarms=LEARNING_LOOP_NOT_RUNNING" in printed
+
+
 def test_ops_alerts_through_the_notifier_with_the_secret_url_variable(ledger, tmp_path, places):
     section = {"provider": "HEALTHCHECKS", "allowed_hosts": ["hc-ping.com"],
                "reminder_minutes": 30, "daily_head_hour_utc": NOW.hour, "timeout_seconds": 5}
@@ -585,6 +693,17 @@ def test_the_owner_positions_command_shows_stops_and_replacements_only(capsys):
     server.status = None
     assert cloud_runtime.positions(env, transport=server.transport) == 1
     assert cloud_runtime.positions({}, transport=server.transport) == 2
+
+
+def test_the_owners_status_commands_ask_nothing_while_the_old_engine_is_parked(capsys):
+    """MANAGED_STATUS_API is then the loop's address, which must not get the old token."""
+    server = StatusServer(healthy_status(NOW))
+    env = {"MANAGED_STATUS_API": "http://127.0.0.1:8780", "CLOUD_ENGINE_PARKED": "1",
+           "MANAGED_STATUS_TOKEN": SECRET_VALUES["MANAGED_STATUS_TOKEN"]}
+    for command in (cloud_runtime.status, cloud_runtime.positions):
+        assert command(env, transport=server.transport) == 2
+        assert capsys.readouterr().out.startswith("CLOUD_STATUS_REFUSED: the old engine is parked")
+    assert server.requests == []
 
 
 def test_a_port_in_use_is_a_startup_failure_not_a_traceback(short_dir, monkeypatch, capsys):

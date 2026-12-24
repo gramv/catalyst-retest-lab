@@ -36,6 +36,9 @@ ops     The watchdog every 30 seconds (the same alarm rules as the Mac watchdog)
         (package ops-alarms): the nightly jobs' scorecard (LEARNING_JOBS_MISSED) and the
         ledger's size (DATABASE_SIZE_HIGH) every five minutes, the ops volume's free space
         (OPS_VOLUME_LOW) every tick. It never holds a broker, Jev or trader credential.
+        While the old engine is parked (CLOUD_ENGINE_PARKED=1) it asks the learning loop's open
+        /health instead of the trader's status (LEARNING_LOOP_NOT_RUNNING) and not for the
+        nightly scorecard; everything else stays.
 jobs    The nightly learning jobs (``learning_jobs``): shadow outcomes, maintenance replays, the
         market reality, the scorecard and, after each week, the weekly review, each step
         independent and logged with its code as it ends; then it exits 0 when every step
@@ -72,6 +75,7 @@ from catalyst_lab.managed_ops import (
     _private_directory,
     atomic_private_json,
     crash_loop_guard,
+    learning_loop_alarms,
     ledger_alarms,
     ops_volume_alarms,
     private_bytes,
@@ -368,16 +372,21 @@ class OpsLoop:
     def read_status(self):
         return self.read("/api/v1/lab/status")
 
-    def read(self, route):
+    def read_loop_health(self):
+        """The learning loop's open answer. The old engine's token is never sent there."""
+        return self.read("/health", headers={})
+
+    def read(self, route, headers=None):
         """GET-only, bounded, status token; any failure is simply 'nothing read'."""
+        if headers is None:
+            headers = {"Authorization": "Bearer " + self.config.status_token}
         try:
             timeout = WATCHDOG["timeout_seconds"]
             deadline = time.monotonic() + timeout
             with httpx.Client(timeout=timeout, trust_env=False, follow_redirects=False,
                               transport=self.transport) as client:
                 with client.stream("GET", self.config.status_api + route,
-                                   headers={"Authorization":
-                                            "Bearer " + self.config.status_token}) as response:
+                                   headers=headers) as response:
                     response.raise_for_status()
                     body = bytearray()
                     for chunk in response.iter_bytes():
@@ -458,32 +467,40 @@ class OpsLoop:
             return None  # Best effort: the dead-man ping must still go out.
 
     def check_ledger(self, now):
-        """The due day's ``DAILY_SCORECARD_V1`` (the jobs' key, ``scorecard_key``) and the
-        ledger's ``pg_database_size``, over the read-only catalyst_app connection (the size
-        needs only CONNECT on the database, which its login holds). A read that fails leaves
-        its fact out, with the failure's code: ``ledger_alarms`` then fails closed."""
+        """The due day's ``DAILY_SCORECARD_V1`` (the jobs' key, ``scorecard_key``; not while the
+        old engine is parked) and the ledger's ``pg_database_size``, over the read-only
+        catalyst_app connection (the size needs only CONNECT on the database, which its login
+        holds). A read that fails leaves its fact out, with the failure's code:
+        ``ledger_alarms`` then fails closed."""
         from catalyst_lab.scorecard import scorecard_key
 
-        day = scorecard_due_day(now)
-        facts = {"checked_at": now.isoformat(), "scorecard_day": day.isoformat()}
+        day = self._scorecard_day(now)
+        facts = {"checked_at": now.isoformat()}
+        if day is not None:
+            facts["scorecard_day"] = day.isoformat()
         try:
             with self._repository().connect() as conn:
-                row = conn.execute(
-                    "SELECT event_seq FROM lab.managed_events WHERE idempotency_key=%s",
-                    (scorecard_key(day),)).fetchone()
-                facts["scorecard_recorded"] = row is not None
+                if day is not None:
+                    row = conn.execute(
+                        "SELECT event_seq FROM lab.managed_events WHERE idempotency_key=%s",
+                        (scorecard_key(day),)).fetchone()
+                    facts["scorecard_recorded"] = row is not None
                 facts["database_bytes"] = conn.execute(
                     "SELECT pg_database_size(current_database()) AS size").fetchone()["size"]
         except Exception as exc:
             facts["code"] = failure_code(exc)
         return facts
 
+    def _scorecard_day(self, now):
+        return None if self.config.engine_parked else scorecard_due_day(now)
+
     def _ledger_check(self, now):
         """The latest ledger check, repeated once it is ``LEDGER_CHECK_EVERY`` old or the due
         day has changed (a failed one too: an unreachable ledger costs one connect timeout)."""
+        day = self._scorecard_day(now)
         try:
             age = now - datetime.fromisoformat(self.ledger["checked_at"])
-            current = (self.ledger["scorecard_day"] == scorecard_due_day(now).isoformat()
+            current = (self.ledger.get("scorecard_day") == (day.isoformat() if day else None)
                        and timedelta(0) <= age < LEDGER_CHECK_EVERY)
         except (KeyError, TypeError, ValueError):
             current = False
@@ -500,15 +517,22 @@ class OpsLoop:
         except Exception as exc:
             return {"code": failure_code(exc)}
 
-    def tick(self, now=None):
-        from catalyst_lab import notify
-
-        now = now or datetime.now(UTC)
+    def trader_alarms(self, now):
+        """The old engine's alarms, from the trader's own status."""
         status = self.read_status()
         alarms = status_alarms(status, now, WATCHDOG)
         if isinstance(status, dict) and status.get("code_version") != self.release[
                 "source_sha256"]:
             alarms.append("RELEASE_CODE_MISMATCH")  # trader and ops must run one release.
+        return alarms
+
+    def tick(self, now=None):
+        from catalyst_lab import notify
+
+        now = now or datetime.now(UTC)
+        parked = self.config.engine_parked
+        alarms = (learning_loop_alarms(self.read_loop_health()) if parked
+                  else self.trader_alarms(now))
         schedule = self._schedule()
         audit = self._scheduled(schedule, "audit", now, AUDIT_EVERY, AUDIT_RETRY,
                                 self.run_audit, "AUDIT_CHECKPOINT_FAILED")
@@ -519,7 +543,7 @@ class OpsLoop:
         if schedule.get("backup_failed"):
             alarms.append("BACKUP_FAILED")
         ledger, volume = self._ledger_check(now), self.ops_volume()
-        alarms += ledger_alarms(ledger) + ops_volume_alarms(volume)
+        alarms += ledger_alarms(ledger, scorecard=not parked) + ops_volume_alarms(volume)
         atomic_private_json(self.schedule_file, schedule)
         section = self.config.notify
         if section:
@@ -562,7 +586,8 @@ def ops(environ=None, *, clock=time.time, stop=None, transport=None, verify_rele
     stop = stop or threading.Event()
     loop = loop_factory(config, release, transport=transport)
     log("ops", "STARTING", release_commit=release["release_commit"],
-        notify="CONFIGURED" if config.notify else "NOT_CONFIGURED")
+        notify="CONFIGURED" if config.notify else "NOT_CONFIGURED",
+        old_engine="PARKED" if config.engine_parked else None)
     ticks = 0
     while not stop.is_set():
         loop.tick()
@@ -829,6 +854,10 @@ POSITION_STATE_KEYS = ("state", "arm", "stop", "target", "stop_replace", "protec
 
 def _owner_reader(environ, transport, out):
     """The ops service's status token and trader URL, for the owner's GET-only commands."""
+    if cloud_config.ENGINE_PARKED in environ:  # The URL is then the learning loop's.
+        print("CLOUD_STATUS_REFUSED: the old engine is parked, so it has no status and no "
+              "positions. The learning loop has its own page", file=out)
+        return None
     try:
         api = cloud_config.status_api(environ.get("MANAGED_STATUS_API", ""),
                                       on_railway=bool(environ.get("RAILWAY_ENVIRONMENT_ID")))

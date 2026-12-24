@@ -7,7 +7,7 @@ name = "catalyst-retest-lab"
 version = "0.1.0"
 description = "Paper-only CATALYST_RETEST_V1 research laboratory"
 requires-python = ">=3.12"
-dependencies = ["fastapi>=0.115,<1", "uvicorn>=0.34,<1", "psycopg[binary]>=3.2,<4", "httpx>=0.28,<1", "websockets>=17,<18"]
+dependencies = ["fastapi>=0.115,<1", "uvicorn>=0.34,<1", "psycopg[binary]>=3.2,<4", "httpx>=0.28,<1", "websockets>=17,<18", "anthropic>=2.25,<3"]
 
 [project.optional-dependencies]
 dev = ["pytest>=8,<10", "ruff>=0.11,<1"]

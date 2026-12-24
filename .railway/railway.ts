@@ -13,11 +13,29 @@
 // ghcr.io/railwayapp-templates/postgres-ssl:18, which Dockerfile.managed's PG_MAJOR matches),
 // trader (the managed engine: one executor), ops (watchdog, audit checkpoints, backups),
 // experiment (the public read-only experiment page, package experiment-page), jobs (the nightly
-// learning cron, package learning-app) and, only while CATALYST_PROVISION is set in the owner's
-// shell, the one-off provision service.
+// learning cron, package learning-app), loop (the learning loop with the owner's page:
+// simulated money only) and, only while CATALYST_PROVISION is set in the owner's shell, the
+// one-off provision service.
 
 import { readFileSync } from "node:fs";
 import { defineRailway, postgres, preserve, project, service, volume } from "railway/iac";
+
+// The old engine (trader and its nightly jobs) is parked; the learning loop runs instead. Both
+// stay in this file with every variable, volume and schedule, because leaving one out deletes it
+// with its secrets and its disk. Parked, they only say so and end with 0, which Railway shows
+// as "Completed" and does not restart. ops keeps its work and watches the loop.
+// Before the first apply with true:
+// 1. The old engine holds no open paper position: once it is parked, nothing watches one.
+// 2. This code is uploaded to trader, ops and jobs. Older code refuses the new variable of ops,
+//    which then stops after five tries: no backup and no alarm. If that happened, upload the
+//    code, and redeploy ops once ten minutes have passed (its crash-loop breaker).
+// To switch back: set this to false, check that `railway config plan` removes nothing but the
+// variables CLOUD_ENGINE_PARKED of ops and EXPERIMENT_ENGINE_PARKED of experiment, then apply.
+// All steps in plain words: docs/LEARNING-LOOP.md, "In the cloud".
+const OLD_ENGINE_PARKED = true;
+function oldEngineStart(component: string): string {
+  return `python -m catalyst_lab.cloud_entry ${OLD_ENGINE_PARKED ? "parked" : component}`;
+}
 
 // Engine settings: exactly the private config v2 example's `environment` map (the same names
 // and values the Mac launcher injects), minus secrets and Mac-only keys, plus four cloud
@@ -101,12 +119,13 @@ export default defineRailway(() => {
   const db = postgres("postgres");
   const traderState = volume("trader-state", { sizeMB: 1024, region: VOLUME_REGION });
   const opsState = volume("ops-state", { sizeMB: 4096, region: VOLUME_REGION });
+  const loopState = volume("loop-state", { sizeMB: 1024, region: VOLUME_REGION });
 
   const trader = service("trader", {
     build: DOCKERFILE,
-    start: "python -m catalyst_lab.cloud_entry trader",
-    healthcheck: "/health",
-    healthcheckTimeout: 300,
+    start: oldEngineStart("trader"),
+    // A parked trader answers nothing, so a health check would fail its deploy.
+    ...(OLD_ENGINE_PARKED ? {} : { healthcheck: "/health", healthcheckTimeout: 300 }),
     replicas: 1,
     deploy: ONE_EXECUTOR,
     volumeMounts: { "/data": traderState },
@@ -137,7 +156,13 @@ export default defineRailway(() => {
     env: {
       CATALYST_ENVIRONMENT: "railway",
       CATALYST_STATE_DIR: "/data",
-      MANAGED_STATUS_API: "http://${{trader.RAILWAY_PRIVATE_DOMAIN}}:8080",
+      // Whom ops watches: the trader's status, or the loop's /health while the trader is parked.
+      ...(OLD_ENGINE_PARKED ? {
+        CLOUD_ENGINE_PARKED: "1",
+        MANAGED_STATUS_API: "http://${{loop.RAILWAY_PRIVATE_DOMAIN}}:8080",
+      } : {
+        MANAGED_STATUS_API: "http://${{trader.RAILWAY_PRIVATE_DOMAIN}}:8080",
+      }),
       AUDIT_DATABASE_URL: dsn("catalyst_app", "${{APP_DATABASE_PASSWORD}}"),
       BACKUP_DATABASE_URL: dsn("catalyst_backup", "${{BACKUP_DATABASE_PASSWORD}}"),
       OPERATOR_DATABASE_URL: dsn("catalyst_operator", "${{OPERATOR_DATABASE_PASSWORD}}"),
@@ -164,6 +189,8 @@ export default defineRailway(() => {
     env: {
       EXPERIMENT_DATABASE_URL: dsn("catalyst_public", "${{ops.PUBLIC_DATABASE_PASSWORD}}"),
       EXPERIMENT_RESEARCH_SCHEDULE_JSON: "${{trader.MANAGED_RESEARCH_SCHEDULE_JSON}}",
+      // Parked, no run will start: the page then names no next run.
+      ...(OLD_ENGINE_PARKED ? { EXPERIMENT_ENGINE_PARKED: "1" } : {}),
     },
   });
 
@@ -182,12 +209,37 @@ export default defineRailway(() => {
   // connection, by reference: no broker or Jev key, no token, no volume.
   const jobs = service("jobs", {
     build: DOCKERFILE,
-    start: "python -m catalyst_lab.cloud_entry jobs",
+    start: oldEngineStart("jobs"),
     replicas: 1,
     deploy: { cronSchedule: "30 5 * * *", restartPolicyType: "NEVER" },
     env: {
       CATALYST_ENVIRONMENT: "railway",
       MANAGED_DATABASE_URL: dsn("catalyst_risk", "${{trader.RISK_DATABASE_PASSWORD}}"),
+    },
+  });
+
+  // The learning loop and the owner's page. Simulated money: it holds no broker key and refuses
+  // to start with one. It writes its records as catalyst_risk (the trader's connection, by
+  // reference). Its disk stays empty: it is there because Railway stops the old copy of a service
+  // with a disk before it starts the new one (https://docs.railway.com/deployments/healthchecks).
+  // Without one, the old copy runs until the new one answers /health, and the new one never does,
+  // because only one copy may hold the ledger: no later deploy would succeed.
+  // The owner enters the three preserved values; without the AI key the steady part still runs,
+  // without the passphrase the page stays closed.
+  const loop = service("loop", {
+    build: DOCKERFILE,
+    start: "python -m catalyst_lab.cloud_entry loop",
+    healthcheck: "/health",
+    replicas: 1,
+    deploy: ONE_EXECUTOR,
+    volumeMounts: { "/data": loopState },
+    env: {
+      CATALYST_ENVIRONMENT: "railway",
+      PORT: "8080",
+      LOOP_DATABASE_URL: dsn("catalyst_risk", "${{trader.RISK_DATABASE_PASSWORD}}"),
+      LOOP_OWNER_PASSPHRASE: preserve(),
+      LOOP_SEATS_JSON: preserve(),
+      ANTHROPIC_API_KEY: preserve(),
     },
   });
 
@@ -215,6 +267,7 @@ export default defineRailway(() => {
   })];
 
   return project("catalyst-retest-lab", {
-    resources: [db, traderState, opsState, trader, ops, experiment, jobs, ...provision],
+    resources: [db, traderState, opsState, loopState, trader, ops, experiment, jobs, loop,
+      ...provision],
   });
 });

@@ -28,6 +28,12 @@ def main():
 
         history_main(sys.argv[2:])
         return
+    if len(sys.argv) > 1 and sys.argv[1] == "loop":
+        # LEARNING_LOOP_V1: the learning loop with simulated money; ``catalyst-lab loop --help``.
+        from catalyst_lab.loop.cli import main as loop_main
+
+        loop_main(sys.argv[2:])
+        return
     if len(sys.argv) > 1 and sys.argv[1] == "stack":
         # LOCAL_STACK_V1 (package oss-packaging): the local Docker stack's commands (scorecard,
         # promote-strategy, ...); ``catalyst-lab stack --help``.
@@ -58,6 +64,7 @@ def main():
             "dashboard",
             "research-import",
             "history-test",
+            "loop",
             "new-strategy",
             "stack",
         ],

@@ -1,14 +1,14 @@
 {
   "version": "US_MACRO_CALENDAR_V1",
   "timezone": "America/New_York",
-  "note": "CRYPTO_ENTRY_PACING_V1 (regime_gate.py): no new crypto entry from 15 minutes before to 45 minutes after each release below. MUST BE EXTENDED: after the earliest coverage 'through' date every paced crypto entry waits (MACRO_CALENDAR_EXPIRED). BLS had not published its 2027 CPI schedule on 2026-10-02; add the January-March 2027 CPI dates (and later ones) from the BLS schedule when published, move CPI 'through' forward, and add the FOMC meetings after March 2027. 2027 FOMC dates are tentative until confirmed at the preceding meeting; re-check them.",
+  "note": "CRYPTO_ENTRY_PACING_V1 (regime_gate.py): no new crypto entry from 15 minutes before to 45 minutes after each release below. LEARNING_LOOP_V1 (loop/facts.py) buys nothing on these days. MUST BE EXTENDED: after the earliest coverage 'through' date every paced crypto entry and every new idea waits (MACRO_CALENDAR_EXPIRED); add the 2028 dates before 31 December 2027. 2027 FOMC dates are tentative until confirmed at the preceding meeting, and CPI dates can move; re-check them. The FOMC meeting of October 26-27, 2027 is left out on purpose: it is about strategy only and no policy decision is announced.",
   "sources": {
-    "CPI": "https://www.bls.gov/schedule/news_release/cpi.htm (read 2026-10-02; releases at 08:30 ET)",
-    "FOMC": "https://www.federalreserve.gov/monetarypolicy/fomccalendars.htm (read 2026-10-02; statement at 14:00 ET on the meeting's last day)"
+    "CPI": "2026: https://www.bls.gov/schedule/news_release/cpi.htm (read 2026-10-02; releases at 08:30 ET). 2027: Principal Federal Economic Indicators for 2027, https://www.whitehouse.gov/wp-content/uploads/2026/10/FY2027-PFEI.pdf (read 2026-12-24)",
+    "FOMC": "https://www.federalreserve.gov/monetarypolicy/fomccalendars.htm (2026 read 2026-10-02, 2027 read 2026-12-24; statement at 14:00 ET on the meeting's last day). Revised 2027 schedule: https://www.federalreserve.gov/newsevents/pressreleases/monetary20261112a.htm"
   },
   "coverage": {
-    "CPI": {"from": "2026-10-01", "through": "2026-12-31"},
-    "FOMC": {"from": "2026-10-01", "through": "2027-03-31"}
+    "CPI": {"from": "2026-10-01", "through": "2027-12-31"},
+    "FOMC": {"from": "2026-10-01", "through": "2027-12-31"}
   },
   "events": [
     {"kind": "CPI", "date": "2026-10-14", "time": "08:30", "label": "CPI for September 2026"},
@@ -17,6 +17,23 @@
     {"kind": "FOMC", "date": "2026-10-28", "time": "14:00", "label": "FOMC statement, October 27-28 meeting"},
     {"kind": "FOMC", "date": "2026-12-09", "time": "14:00", "label": "FOMC statement, December 8-9 meeting (SEP)"},
     {"kind": "FOMC", "date": "2027-01-27", "time": "14:00", "label": "FOMC statement, January 26-27 meeting (tentative)"},
-    {"kind": "FOMC", "date": "2027-03-17", "time": "14:00", "label": "FOMC statement, March 16-17 meeting (SEP, tentative)"}
+    {"kind": "FOMC", "date": "2027-03-17", "time": "14:00", "label": "FOMC statement, March 16-17 meeting (SEP, tentative)"},
+    {"kind": "CPI", "date": "2027-01-13", "time": "08:30", "label": "CPI for December 2026"},
+    {"kind": "CPI", "date": "2027-02-11", "time": "08:30", "label": "CPI for January 2027"},
+    {"kind": "CPI", "date": "2027-03-10", "time": "08:30", "label": "CPI for February 2027"},
+    {"kind": "CPI", "date": "2027-04-13", "time": "08:30", "label": "CPI for March 2027"},
+    {"kind": "CPI", "date": "2027-05-12", "time": "08:30", "label": "CPI for April 2027"},
+    {"kind": "CPI", "date": "2027-06-10", "time": "08:30", "label": "CPI for May 2027"},
+    {"kind": "CPI", "date": "2027-07-14", "time": "08:30", "label": "CPI for June 2027"},
+    {"kind": "CPI", "date": "2027-08-11", "time": "08:30", "label": "CPI for July 2027"},
+    {"kind": "CPI", "date": "2027-09-14", "time": "08:30", "label": "CPI for August 2027"},
+    {"kind": "CPI", "date": "2027-10-14", "time": "08:30", "label": "CPI for September 2027"},
+    {"kind": "CPI", "date": "2027-11-10", "time": "08:30", "label": "CPI for October 2027"},
+    {"kind": "CPI", "date": "2027-12-10", "time": "08:30", "label": "CPI for November 2027"},
+    {"kind": "FOMC", "date": "2027-04-28", "time": "14:00", "label": "FOMC statement, April 27-28 meeting (tentative)"},
+    {"kind": "FOMC", "date": "2027-06-09", "time": "14:00", "label": "FOMC statement, June 8-9 meeting (SEP, tentative)"},
+    {"kind": "FOMC", "date": "2027-07-28", "time": "14:00", "label": "FOMC statement, July 27-28 meeting (tentative)"},
+    {"kind": "FOMC", "date": "2027-09-15", "time": "14:00", "label": "FOMC statement, September 14-15 meeting (SEP, tentative)"},
+    {"kind": "FOMC", "date": "2027-11-17", "time": "14:00", "label": "FOMC statement, November 16-17 meeting (SEP, tentative)"}
   ]
 }

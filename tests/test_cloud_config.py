@@ -278,6 +278,18 @@ def test_ops_holds_no_trading_secret_and_reads_status_privately(tmp_path, places
     assert refused(ops_config, bad_role, places).code == "CLOUD_DATABASE_URL_INVALID"
 
 
+def test_ops_knows_that_the_old_engine_is_parked_from_exactly_one_value(tmp_path, places):
+    assert ops_config(ops_env(tmp_path), **places).engine_parked is False
+    assert ops_config(ops_env(tmp_path, CLOUD_ENGINE_PARKED="1"), **places).engine_parked is True
+    for value in ("", "0", "2", "01", " 1", "true", "PARKED", "no"):
+        error = refused(ops_config, ops_env(tmp_path, CLOUD_ENGINE_PARKED=value), places)
+        assert (error.code, error.names) == ("CLOUD_ENGINE_SETTING_INVALID",
+                                             ("CLOUD_ENGINE_PARKED",)), value
+    # Only ops has this switch: the old engine itself never starts with it.
+    error = refused(trader_config, trader_env(tmp_path, CLOUD_ENGINE_PARKED="1"), places)
+    assert error.code == "CLOUD_UNKNOWN_ENGINE_VARIABLE"
+
+
 def test_ops_notify_uses_the_secret_url_variable(tmp_path, places):
     section = {"provider": "HEALTHCHECKS", "allowed_hosts": ["hc-ping.com"],
                "reminder_minutes": 30, "daily_head_hour_utc": 6, "timeout_seconds": 5}

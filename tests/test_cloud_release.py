@@ -5,6 +5,7 @@ A throwaway git repository under pytest's temporary directory; nothing is upload
 
 import importlib.util
 import json
+import re
 import stat
 from datetime import UTC, datetime
 from pathlib import Path
@@ -37,6 +38,15 @@ def test_stage_exports_the_committed_tree_with_its_identity(repo, tmp_path):
                for line in result["deploy"])
     with pytest.raises(staging.ReleaseError, match="STAGE_DIRECTORY_EXISTS"):
         staging.stage(repo, out)
+
+
+def test_it_prints_an_upload_command_for_every_service_with_our_code(repo, tmp_path):
+    spec = (SCRIPT.parents[1] / ".railway" / "railway.ts").read_text()
+    services = re.findall(r'\bservice\("([a-z-]+)", \{', spec)
+    out = tmp_path / "release"
+    assert sorted(services) == ["experiment", "jobs", "loop", "ops", "provision", "trader"]
+    assert sorted(staging.stage(repo, out)["deploy"]) == [
+        f"railway up {out} --path-as-root --service {name} --ci" for name in sorted(services)]
 
 
 def test_stage_never_carries_a_config_as_code_file(repo, tmp_path):

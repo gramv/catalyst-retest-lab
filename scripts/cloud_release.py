@@ -24,7 +24,7 @@ from catalyst_lab.cloud_release import SOURCE_FILE, source_document  # noqa: E40
 from catalyst_lab.managed_ops import package_sha256  # noqa: E402
 
 REPOSITORY = Path(__file__).resolve().parents[1]
-SERVICES = ("provision", "trader", "ops", "experiment")
+SERVICES = ("provision", "trader", "ops", "experiment", "jobs", "loop")
 # Config as Code files of the legacy review surface (docs/RAILWAY-DEPLOYMENT.md 2.3). This
 # deployment is Infrastructure as Code only, so a staged release never carries one: no deploy
 # can pick up its build or start settings (first deploy, 2026-09-28).

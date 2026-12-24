@@ -55,7 +55,7 @@ HOUR = timedelta(hours=1)
 DAY = timedelta(days=1)
 COINBASE_HOST = "api.exchange.coinbase.com"
 COINBASE_MAX_CANDLES = 300
-COINBASE_GRANULARITY = {"1Min": 60, "1Hour": 3600}
+COINBASE_GRANULARITY = {"1Min": 60, "1Hour": 3600, "1Day": 86400}
 _COINBASE_PATH = re.compile(r"^/products/[A-Z0-9]{1,16}-USD/candles$")
 _SYMBOL = re.compile(r"^([A-Z0-9]{1,16})/USD$")
 _ROW_KEYS = frozenset("tohlcv")
