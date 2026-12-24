@@ -35,6 +35,8 @@ const project = await mod.default({ environment: "production" });
 process.stdout.write(JSON.stringify(project));
 """
 EXTERNAL = {"APCA_API_KEY_ID", "APCA_API_SECRET_KEY", "TYPESAFE_API_KEY"}
+LOOP_PRIVATE = {"LOOP_OWNER_PASSPHRASE", "LOOP_SEATS_JSON", "ANTHROPIC_API_KEY"}
+PARKED_SWITCH = re.compile(r"^const OLD_ENGINE_PARKED = (?:true|false);$", re.MULTILINE)
 PRESERVED = {"type": "preserve"}
 
 
@@ -48,16 +50,19 @@ def node():
     return path
 
 
-def evaluate(tmp_path, provision=None, spec=None, extra_env=None):
+def evaluate(tmp_path, provision=None, spec=None, extra_env=None, parked=False):
     """The CLI's evaluation shape: node --experimental-strip-types, ESM, the file's own dir.
     ``spec`` replaces the checkout's railway.ts text (an owner's edit of it); ``extra_env`` is
-    the owner's shell (the migration's CATALYST_MIGRATE_* values)."""
+    the owner's shell (the migration's CATALYST_MIGRATE_* values). ``parked`` sets the file's
+    OLD_ENGINE_PARKED, so every test holds whichever way the committed file is switched."""
+    if spec is None:
+        spec = (CHECKOUT / ".railway" / "railway.ts").read_text()
+    assert len(PARKED_SWITCH.findall(spec)) == 1
+    spec = PARKED_SWITCH.sub(f"const OLD_ENGINE_PARKED = {json.dumps(parked)};", spec)
     root = tmp_path / "checkout"
     (root / ".railway").mkdir(parents=True)
     (root / "deploy").mkdir()
-    shutil.copy(CHECKOUT / ".railway" / "railway.ts", root / ".railway" / "railway.ts")
-    if spec is not None:
-        (root / ".railway" / "railway.ts").write_text(spec)
+    (root / ".railway" / "railway.ts").write_text(spec)
     shutil.copy(CHECKOUT / ".railway" / "package.json", root / ".railway" / "package.json")
     shutil.copy(CHECKOUT / "deploy" / "private-paper.example.json", root / "deploy")
     stub = root / ".railway" / "node_modules" / "railway"
@@ -85,7 +90,7 @@ def service_env(resources, name):
 
 def resolve(value, secrets):
     """Railway's reference substitution, for the values a deployment would see."""
-    domains = {"postgres": "postgres.railway.internal", "trader": "trader.railway.internal"}
+    domains = {name: f"{name}.railway.internal" for name in ("postgres", "trader", "loop")}
 
     def one(match):
         ref = match.group(1)
@@ -113,20 +118,24 @@ def secrets():
                            "APP_DATABASE_PASSWORD", "BACKUP_DATABASE_PASSWORD",
                            "OPERATOR_DATABASE_PASSWORD", "PUBLIC_DATABASE_PASSWORD",
                            "MANAGED_API_TOKEN", "MANAGED_STATUS_TOKEN", "MANAGED_OPERATOR_TOKEN",
-                           "APCA_API_SECRET_KEY", "TYPESAFE_API_KEY")}
+                           "APCA_API_SECRET_KEY", "TYPESAFE_API_KEY",
+                           "LOOP_OWNER_PASSPHRASE", "ANTHROPIC_API_KEY")}
     values.update(APCA_API_KEY_ID="PKFIXTURE000000000001",
                   MANAGED_AGENT_TOKENS_JSON=json.dumps(
-                      {"muse": "fixture-muse-agent-token-0123456789abcdefghijkl"}))
+                      {"muse": "fixture-muse-agent-token-0123456789abcdefghijkl"}),
+                  LOOP_SEATS_JSON=json.dumps({"scanner": {
+                      "provider": "claude", "model": "test-model",
+                      "prices": {"input": "4", "output": "20"}}}))
     return values
 
 
-def test_four_services_one_database_two_volumes_and_no_provisioner_by_default(tmp_path):
+def test_five_services_one_database_three_volumes_and_no_provisioner_by_default(tmp_path):
     resources, project = evaluate(tmp_path)
     assert project["name"] == "catalyst-retest-lab"
-    # Package learning-app added the jobs cron service beside the three running services.
+    # Package learning-app added the jobs cron service, the learning loop its own service.
     assert set(resources) == {"database.postgres", "volume.trader-state", "volume.ops-state",
-                              "service.trader", "service.ops", "service.experiment",
-                              "service.jobs"}
+                              "volume.loop-state", "service.trader", "service.ops",
+                              "service.experiment", "service.jobs", "service.loop"}
     for mode in ("initial", "rotate-passwords"):
         with_provision, _ = evaluate(tmp_path / mode, provision=mode)
         config = with_provision["service.provision"]["config"]
@@ -202,7 +211,8 @@ def test_trader_is_one_executor_with_its_volume_health_and_restart_semantics(tmp
     # stores a default as null, and a declared default plans as a change on every apply.
     assert trader["deploy"] == {"restartPolicyMaxRetries": 100, "overlapSeconds": 0,
                                 "drainingSeconds": 30}
-    for name in ("trader-state", "ops-state"):  # Pinned: an unset region plans destructively.
+    # Pinned: an unset region plans destructively.
+    for name in ("trader-state", "ops-state", "loop-state"):
         assert resources[f"volume.{name}"]["config"]["region"] == "us-east4-eqdc4a"
     assert trader["build"] == {"builder": "DOCKERFILE", "dockerfilePath": "Dockerfile.managed"}
     assert trader["start"] == "python -m catalyst_lab.cloud_entry trader"
@@ -268,7 +278,8 @@ def test_every_secret_is_preserved_and_no_literal_looks_like_a_credential(tmp_pa
     generated = {target for secret in module.CATALOG for target in secret.targets}
     external = {("trader", name) for name in EXTERNAL}
     notify = {("ops", "CLOUD_NOTIFY_JSON"), ("ops", "NOTIFY_PING_URL")}
-    assert preserved == generated | external | notify
+    loop = {("loop", name) for name in LOOP_PRIVATE}
+    assert preserved == generated | external | notify | loop
     assert credential_findings("\n".join(literals)) == []
     for value in literals:  # Secrets appear only as ${{references}}, never as values.
         for match in re.findall(r":([^@:/]+)@", value):
@@ -349,6 +360,98 @@ def test_experiment_gets_only_its_read_only_connection(tmp_path):
         names = set(service_env(resources, service))
         assert not names & (EXTERNAL | {"MANAGED_API_TOKEN", "MANAGED_OPERATOR_TOKEN",
                                         "MANAGED_AGENT_TOKENS_JSON", "RISK_DATABASE_PASSWORD"})
+
+
+@pytest.mark.parametrize("parked", [False, True])
+def test_the_loop_is_one_executor_without_a_broker_key(tmp_path, secrets, parked):
+    """Without a disk Railway keeps the old copy until the new one answers /health. The new one
+    cannot answer before the old one lets go of the ledger, so no later deploy would succeed."""
+    from psycopg.conninfo import conninfo_to_dict
+
+    from catalyst_lab.loop.settings import LoopSettings
+
+    loop = evaluate(tmp_path, parked=parked)[0]["service.loop"]["config"]
+    disk = loop.pop("volumeMounts")
+    assert list(disk) == ["/data"] and disk["/data"]["address"] == "volume.loop-state"
+    assert loop == {
+        "build": {"builder": "DOCKERFILE", "dockerfilePath": "Dockerfile.managed"},
+        "start": "python -m catalyst_lab.cloud_entry loop",
+        "healthcheck": "/health",
+        "replicas": 1,
+        "deploy": {"restartPolicyMaxRetries": 100, "overlapSeconds": 0, "drainingSeconds": 30},
+        "env": {
+            "CATALYST_ENVIRONMENT": "railway",
+            "PORT": "8080",
+            "LOOP_DATABASE_URL": "postgresql://catalyst_risk:${{trader.RISK_DATABASE_PASSWORD}}"
+                                 "@${{postgres.RAILWAY_PRIVATE_DOMAIN}}:5432/catalyst_lab"
+                                 "?sslmode=require",
+            **{name: PRESERVED for name in LOOP_PRIVATE}},
+    }
+    settings = LoopSettings.from_env(deployed_env(loop["env"], secrets))
+    parts = conninfo_to_dict(settings.database_url)
+    assert (parts["user"], parts["password"], parts["host"], parts["sslmode"]) == (
+        "catalyst_risk", secrets["RISK_DATABASE_PASSWORD"], "postgres.railway.internal",
+        "require")
+    assert settings.owner_passphrase and list(settings.seats) == ["scanner"]
+    # The first deploy: the owner has not entered the three private values yet.
+    first = LoopSettings.from_env(deployed_env(
+        {k: v for k, v in loop["env"].items() if v != PRESERVED}, secrets))
+    assert first.owner_passphrase is None and first.seats == {}
+
+
+def test_parking_the_old_engine_keeps_its_secrets_and_disks(tmp_path):
+    """Leaving a service, a variable or a volume out would delete it on the next apply. A parked
+    service ends at once with 0, so a health check would fail its deploy; ON_FAILURE does not
+    restart it, and the nightly schedule only says again that it is parked."""
+    running, _ = evaluate(tmp_path / "running")
+    parked, _ = evaluate(tmp_path / "parked", parked=True)
+    assert set(parked) == set(running)
+    changed = {address for address in running if parked[address] != running[address]}
+    assert changed == {"service.trader", "service.jobs", "service.ops"}
+    for name in ("trader", "jobs"):
+        before = dict(running[f"service.{name}"]["config"])
+        for check in ("healthcheck", "healthcheckTimeout"):
+            before.pop(check, None)
+        assert parked[f"service.{name}"]["config"] == {
+            **before, "start": "python -m catalyst_lab.cloud_entry parked"}
+    ops = dict(running["service.ops"]["config"])
+    assert "CLOUD_ENGINE_PARKED" not in ops["env"]
+    ops["env"] = {**ops["env"], "CLOUD_ENGINE_PARKED": "1",
+                  "MANAGED_STATUS_API": "http://${{loop.RAILWAY_PRIVATE_DOMAIN}}:8080"}
+    assert parked["service.ops"]["config"] == ops
+
+
+def test_a_parked_project_can_still_be_migrated(tmp_path):
+    plain, _ = evaluate(tmp_path / "plain", parked=True)
+    migrating, _ = evaluate(tmp_path / "migrate", provision="migrate", extra_env=MIGRATE_ENV,
+                            parked=True)
+    assert "migrate" in migrating.pop("service.provision")["config"]["start"]
+    assert migrating == plain
+
+
+@pytest.mark.parametrize("parked", [False, True])
+def test_the_entrypoint_knows_every_start_command(tmp_path, parked):
+    from catalyst_lab import cloud_entry
+
+    resources, _ = evaluate(tmp_path, parked=parked)
+    components = {}
+    for address, item in resources.items():
+        start = item.get("config", {}).get("start", "").split()
+        if start[:3] == ["python", "-m", "catalyst_lab.cloud_entry"]:
+            components[address.removeprefix("service.")] = cloud_entry.command(start[3:])[0]
+    old = {"trader": "parked", "jobs": "parked"} if parked else {"trader": "trader",
+                                                                  "jobs": "jobs"}
+    assert components == {**old, "ops": "ops", "loop": "loop"}
+
+
+def test_parked_ops_asks_the_loop_and_passes_the_cloud_profile(tmp_path, secrets):
+    resources, _ = evaluate(tmp_path, parked=True)
+    places = {"cwd": tmp_path, "release_root": tmp_path}
+    ops = cloud_config.ops_config(deployed_env(service_env(resources, "ops"), secrets), **places)
+    assert ops.engine_parked and ops.status_api == "http://loop.railway.internal:8080"
+    # The old engine's own checks still accept its kept settings, so it can be switched back.
+    cloud_config.trader_config(deployed_env(service_env(resources, "trader"), secrets), **places)
+    cloud_config.jobs_config(deployed_env(service_env(resources, "jobs"), secrets), **places)
 
 
 def test_the_provisioner_reads_each_password_where_it_lives(tmp_path):

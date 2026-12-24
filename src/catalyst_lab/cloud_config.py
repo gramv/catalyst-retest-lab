@@ -60,8 +60,11 @@ TRADER_NAMES = (ENV_NAMES | set(ROLE_TOKENS) | {AGENT_TOKENS} | TRADER_PASSWORDS
                 | ALPACA_ENDPOINT_NAMES) - {"TYPESAFE_ENV_FILE"}
 OPS_REQUIRED = ("MANAGED_STATUS_TOKEN", "MANAGED_STATUS_API", "AUDIT_DATABASE_URL",
                 "BACKUP_DATABASE_URL")
+# "1" while the old engine is parked: MANAGED_STATUS_API is then the learning loop's address and
+# ops asks its /health. Absent while the old engine runs. Anything else is refused.
+ENGINE_PARKED = "CLOUD_ENGINE_PARKED"
 OPS_OPTIONAL = ("OPERATOR_DATABASE_URL", "CLOUD_BACKUP_RETENTION_DAYS", "CLOUD_NOTIFY_JSON",
-                "NOTIFY_PING_URL")
+                "NOTIFY_PING_URL", ENGINE_PARKED)
 OPS_NAMES = frozenset(OPS_REQUIRED) | frozenset(OPS_OPTIONAL) | OPS_PASSWORDS
 # The ops service never holds broker, Jev or trader credentials (least privilege).
 TRADING_SECRETS = ("APCA_API_KEY_ID", "APCA_API_SECRET_KEY", "TYPESAFE_API_KEY",
@@ -133,6 +136,7 @@ class OpsConfig:
     backup_retention_days: int = 14
     notify: dict = field(default_factory=dict)
     notify_ping_url: str | None = field(default=None, repr=False)
+    engine_parked: bool = False
 
 
 def _placeholder(value):
@@ -317,9 +321,13 @@ def ops_config(environ, *, cwd=None, release_root=None):
     retention = environ.get("CLOUD_BACKUP_RETENTION_DAYS", "14")
     if not retention.isdigit() or not 1 <= int(retention) <= 365:
         raise CloudConfigError("CLOUD_BACKUP_RETENTION_INVALID", ["CLOUD_BACKUP_RETENTION_DAYS"])
+    parked = environ.get(ENGINE_PARKED)
+    if parked not in {None, "1"}:
+        raise CloudConfigError("CLOUD_ENGINE_SETTING_INVALID", [ENGINE_PARKED])
     notify, url = notify_settings(environ)
     return OpsConfig(runtime, api, token, urls["AUDIT_DATABASE_URL"],
-                     urls["BACKUP_DATABASE_URL"], operator, int(retention), notify, url)
+                     urls["BACKUP_DATABASE_URL"], operator, int(retention), notify, url,
+                     engine_parked=parked is not None)
 
 
 def jobs_config(environ, *, cwd=None, release_root=None):

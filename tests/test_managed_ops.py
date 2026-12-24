@@ -860,6 +860,26 @@ def test_ledger_alarms_raise_a_missed_scorecard_and_a_large_ledger_and_fail_clos
         assert ledger_alarms(broken) == ["LEDGER_CHECK_FAILED"], broken
 
 
+def test_ledger_alarms_do_not_ask_for_the_scorecard_of_a_parked_engine():
+    from catalyst_lab.managed_ops import DATABASE_SIZE_HIGH_BYTES, ledger_alarms
+
+    assert ledger_alarms({"database_bytes": 211_000_000}, scorecard=False) == []
+    assert ledger_alarms({"database_bytes": DATABASE_SIZE_HIGH_BYTES}, scorecard=False) == [
+        "DATABASE_SIZE_HIGH"]
+    for broken in (None, {"code": "OPERATIONALERROR"}, {"database_bytes": "211"},
+                   {"database_bytes": -1}):
+        assert ledger_alarms(broken, scorecard=False) == ["LEDGER_CHECK_FAILED"], broken
+
+
+def test_only_a_clear_yes_from_the_learning_loop_raises_no_alarm():
+    from catalyst_lab.managed_ops import learning_loop_alarms
+
+    assert learning_loop_alarms({"ok": True}) == []
+    for answer in (None, {}, [], "ok", {"ok": False}, {"ok": 1}, {"ok": "true"},
+                   {"status": "ok"}):
+        assert learning_loop_alarms(answer) == ["LEARNING_LOOP_NOT_RUNNING"], answer
+
+
 def test_the_ops_volume_alarms_below_twenty_percent_free_and_fails_closed():
     from catalyst_lab.managed_ops import OPS_VOLUME_MIN_FREE_PERCENT, ops_volume_alarms
 

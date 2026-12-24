@@ -6,6 +6,7 @@ This process is not root, so the root branch is exercised with injected function
 
 import os
 import stat
+import subprocess
 import sys
 from types import SimpleNamespace
 
@@ -21,10 +22,14 @@ def test_components_map_to_fixed_argv_without_a_shell():
     assert cloud_entry.command(["provision", "initial"])[1] == [
         sys.executable, "-m", "catalyst_lab.cloud_provision", "initial"]
     assert cloud_entry.command(["provision", "rotate-passwords"])[1][-1] == "rotate-passwords"
+    assert cloud_entry.command(["loop"]) == ("loop", [
+        sys.executable, "-m", "catalyst_lab.loop.cli", "serve", "--host", "0.0.0.0",
+        "--port", "8080"])
 
 
 @pytest.mark.parametrize("argv", [[], ["web"], ["trader", "--port", "1"], ["provision"],
-                                  ["provision", "drop-everything"], ["ops", "extra"]])
+                                  ["provision", "drop-everything"], ["ops", "extra"],
+                                  ["loop", "tick"], ["parked", "extra"]])
 def test_anything_else_is_refused(argv, capsys):
     with pytest.raises(SystemExit) as exited:
         cloud_entry.command(argv)
@@ -84,6 +89,39 @@ def test_root_drops_then_execs_the_component_with_the_runtime_users_home(monkeyp
     cloud_entry.main(["provision", "initial"], execve=entry.execve, environ={"HOME": "/root"})
     assert [call[0] for call in entry.calls] == ["getpwuid", "drop", "exec"]
     assert entry.calls[-1][3] == {"HOME": "/nonexistent"}
+
+
+def test_the_loop_leaves_its_empty_disk_alone_and_never_runs_as_root(monkeypatch):
+    entry = RootEntry(monkeypatch)
+    environ = {"HOME": "/root", "PORT": "8080", "RAILWAY_VOLUME_MOUNT_PATH": "/data"}
+    cloud_entry.main(["loop"], execve=entry.execve, environ=environ)
+    assert [call[0] for call in entry.calls] == ["getpwuid", "drop", "exec"]
+    assert entry.calls[-1][3] == {**environ, "HOME": "/nonexistent"}
+
+
+def test_a_parked_service_drops_root_says_so_and_starts_nothing(monkeypatch, capsys):
+    entry = RootEntry(monkeypatch)
+    dropped = lambda: entry.calls.append(("drop", capsys.readouterr().out))  # noqa: E731
+    monkeypatch.setattr(cloud_entry, "drop_privileges", dropped)
+    assert cloud_entry.main(["parked"], execve=entry.execve,
+                            environ={"HOME": "/root", "CATALYST_STATE_DIR": "/data"}) is None
+    assert entry.calls == [("getpwuid", 10001), ("drop", "")]  # Nothing said before the drop.
+    assert capsys.readouterr().out == cloud_entry.PARKED + "\n"
+
+
+def test_a_parked_service_ends_with_zero_and_loads_nothing_else():
+    """The real process, with nothing in its environment but the path to the package."""
+    source = os.path.dirname(os.path.dirname(cloud_entry.__file__))
+    probe = ("import runpy, sys\nsys.argv = ['cloud_entry', 'parked']\n"
+             "runpy.run_module('catalyst_lab.cloud_entry', run_name='__main__')\n"
+             "print(sorted(n for n in sys.modules if n.startswith('catalyst_lab.')"
+             " or n in {'socket', 'psycopg', 'httpx', 'subprocess'}))")
+    for command, extra in ((["-m", "catalyst_lab.cloud_entry", "parked"], ""),
+                           (["-c", probe], "[]\n")):
+        ended = subprocess.run([sys.executable, *command], env={"PYTHONPATH": source},
+                               capture_output=True, text=True, timeout=30)
+        assert (ended.returncode, ended.stdout, ended.stderr) == (
+            0, cloud_entry.PARKED + "\n" + extra, "")
 
 
 @pytest.mark.parametrize("home", [None, "", "relative", "/root"])
