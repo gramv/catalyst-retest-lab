@@ -1,0 +1,108 @@
+{
+  "version": "LOOP_UNLOCKS_HANDCHECK_V1",
+  "note": "The nine coins without a DefiLlama schedule, checked by hand (design section 17). none_known: no large unlock is known, meaning no release to insiders or private investors of 5% or more of the coins already unlocked. unknown: the evidence is not clear, so the coin gets no money. Token accounts, contracts and escrows were read directly from the ledgers through the listed public servers.",
+  "coins": [
+    {
+      "coin": "ADA",
+      "status": "none_known",
+      "reason": "The founding companies got 5.19 billion ADA when the network began in 2017. IOHK said it would hold its share back in thirds, the last one released after 1 June 2019. The ADA not yet in circulation (7.4 of 45 billion) sit in the protocol's reserve and treasury and leave as staking rewards and voted payments, a small part every five days.",
+      "sources": [
+        "https://cardano.org/genesis/",
+        "https://www.iog.io/news/statement-on-iohks-ada-holdings",
+        "https://docs.cardano.org/about-cardano/explore-more/monetary-policy",
+        "https://api.coingecko.com/api/v3/coins/cardano"
+      ],
+      "checked": "2026-12-24"
+    },
+    {
+      "coin": "BCH",
+      "status": "none_known",
+      "reason": "Bitcoin Cash split from Bitcoin in August 2017, so everyone who held bitcoin got the same amount and nobody got an allocation. New coins come only from mining, by a fixed rule in the software that halves every 210,000 blocks.",
+      "sources": [
+        "https://github.com/bitcoincashorg/bitcoincash.org/blob/master/spec/uahf-technical-spec.md",
+        "https://gitlab.com/bitcoin-cash-node/bitcoin-cash-node/-/blob/master/src/validation.cpp",
+        "https://api.coingecko.com/api/v3/coins/bitcoin-cash"
+      ],
+      "checked": "2026-12-24"
+    },
+    {
+      "coin": "BONK",
+      "status": "none_known",
+      "reason": "About a fifth of the coins went to 22 early contributors, released evenly over three years, never in one piece. That ended on 30 December 2025 and no release is left, although one tracker still showed 5% as locked on one of its pages. The token's account on Solana shows that nobody can create more.",
+      "sources": [
+        "https://streamflow.finance/case-studies/bonk",
+        "https://app.tokenomics.com/tokenomics/bonk/unlocks",
+        "https://api.mainnet-beta.solana.com"
+      ],
+      "checked": "2026-12-24"
+    },
+    {
+      "coin": "PAXG",
+      "status": "none_known",
+      "reason": "Each token stands for one ounce of gold held in a vault. Paxos creates tokens when customers buy and destroys them when customers redeem. There is no team or investor share that could unlock.",
+      "sources": [
+        "https://www.paxos.com/paxg-whitepaper.pdf",
+        "https://www.paxos.com/terms-and-conditions/pax-gold-terms-conditions"
+      ],
+      "checked": "2026-12-24"
+    },
+    {
+      "coin": "PEPE",
+      "status": "none_known",
+      "reason": "All 420.69 trillion coins have existed since the first day, all count as circulating, and the contract has no owner. No release schedule exists. The team kept 6.9% in a wallet for exchange listings; those were never locked, so it can sell without an unlock.",
+      "sources": [
+        "https://www.pepe.vip/",
+        "https://iq.wiki/wiki/pepe-cryptocurrency",
+        "https://ethereum-rpc.publicnode.com",
+        "https://api.coingecko.com/api/v3/coins/pepe"
+      ],
+      "checked": "2026-12-24"
+    },
+    {
+      "coin": "RENDER",
+      "status": "unknown",
+      "reason": "New coins are small: 4.56 million for the year from December 2026, under 1% of those in circulation. But search results quote a Render post from the end of 2022 about 42 million older coins still in escrow, and we could not open it or find what is left today. Trackers also disagree by about 38 million coins on how many are in circulation. A release above 5% cannot be ruled out.",
+      "sources": [
+        "https://github.com/rendernetwork/RNPs/blob/main/RNP-001.md",
+        "https://github.com/rendernetwork/RNPs/blob/main/RNP-025.md",
+        "https://medium.com/render-token/rndr-distributions-and-unlocks-4581f285cd3e",
+        "https://api.coingecko.com/api/v3/coins/render-token",
+        "https://tokenomist.ai/render-token/unlock-events"
+      ],
+      "checked": "2026-12-24"
+    },
+    {
+      "coin": "SHIB",
+      "status": "none_known",
+      "reason": "All coins were created in 2020: half went into a trading pool and half to one outsider, who destroyed about 41% of the supply in 2021 and gave most of the rest to charity. All that remain count as circulating. No team or investor share with a release schedule is known.",
+      "sources": [
+        "https://coinmarketcap.com/currencies/shiba-inu/",
+        "https://ethereum-rpc.publicnode.com",
+        "https://api.coingecko.com/api/v3/coins/shiba-inu"
+      ],
+      "checked": "2026-12-24"
+    },
+    {
+      "coin": "WIF",
+      "status": "none_known",
+      "reason": "The whole supply of 998.8 million was released at the start in 2023, with no release schedule, and all of it counts as circulating. The token's account on Solana shows that nobody can create more.",
+      "sources": [
+        "https://api.mainnet-beta.solana.com",
+        "https://www.theblock.co/price/dogwifhat",
+        "https://api.coingecko.com/api/v3/coins/dogwifcoin"
+      ],
+      "checked": "2026-12-24"
+    },
+    {
+      "coin": "XRP",
+      "status": "none_known",
+      "reason": "Ripple does count as an insider, and up to 1 billion XRP leave its escrow on the first of every month. That is about 1.4% of the 69 billion already out of escrow, well under 5%, and Ripple usually locks most of it up again. On 24 December 2026 the ledger showed 97 escrows with 30.8 billion XRP, never more than 1 billion due on one day, until July 2029.",
+      "sources": [
+        "https://xrplcluster.com/",
+        "https://api.xrpscan.com/api/v1/names/well-known",
+        "https://ripple.com/insights/explanation-ripples-xrp-escrow/"
+      ],
+      "checked": "2026-12-24"
+    }
+  ]
+}

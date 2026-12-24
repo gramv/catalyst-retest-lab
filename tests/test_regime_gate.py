@@ -116,19 +116,37 @@ def test_the_calendar_file_parses_covers_the_owners_period_and_says_to_extend_it
     calendar = MacroCalendar.load()
     raw = json.loads(regime_gate.CALENDAR_FILE.read_text())
     assert calendar.version == "US_MACRO_CALENDAR_V1" and "MUST BE EXTENDED" in raw["note"]
-    assert calendar.covers_through == date(2026, 12, 31)  # BLS 2027 CPI dates not yet out.
-    assert raw["coverage"]["FOMC"]["through"] == "2027-03-31"
+    assert calendar.covers_through == date(2027, 12, 31)
+    assert {c["through"] for c in raw["coverage"].values()} == {"2027-12-31"}
     kinds = {}
     for kind, instant, _ in calendar.events:
         kinds.setdefault(kind, []).append(instant)
     # CPI at 08:30 New York, FOMC statements at 14:00 New York (EDT and EST both).
     assert kinds["CPI"] == [datetime(2026, 10, 14, 12, 30, tzinfo=UTC),
                             datetime(2026, 11, 10, 13, 30, tzinfo=UTC),
-                            datetime(2026, 12, 10, 13, 30, tzinfo=UTC)]
+                            datetime(2026, 12, 10, 13, 30, tzinfo=UTC),
+                            datetime(2027, 1, 13, 13, 30, tzinfo=UTC),
+                            datetime(2027, 2, 11, 13, 30, tzinfo=UTC),
+                            datetime(2027, 3, 10, 13, 30, tzinfo=UTC),
+                            datetime(2027, 4, 13, 12, 30, tzinfo=UTC),
+                            datetime(2027, 5, 12, 12, 30, tzinfo=UTC),
+                            datetime(2027, 6, 10, 12, 30, tzinfo=UTC),
+                            datetime(2027, 7, 14, 12, 30, tzinfo=UTC),
+                            datetime(2027, 8, 11, 12, 30, tzinfo=UTC),
+                            datetime(2027, 9, 14, 12, 30, tzinfo=UTC),
+                            datetime(2027, 10, 14, 12, 30, tzinfo=UTC),
+                            datetime(2027, 11, 10, 13, 30, tzinfo=UTC),
+                            datetime(2027, 12, 10, 13, 30, tzinfo=UTC)]
+    # The meeting of October 26-27, 2027 announces no decision, so it is not in the file.
     assert kinds["FOMC"] == [datetime(2026, 10, 28, 18, 0, tzinfo=UTC),
                              datetime(2026, 12, 9, 19, 0, tzinfo=UTC),
                              datetime(2027, 1, 27, 19, 0, tzinfo=UTC),
-                             datetime(2027, 3, 17, 18, 0, tzinfo=UTC)]
+                             datetime(2027, 3, 17, 18, 0, tzinfo=UTC),
+                             datetime(2027, 4, 28, 18, 0, tzinfo=UTC),
+                             datetime(2027, 6, 9, 18, 0, tzinfo=UTC),
+                             datetime(2027, 7, 28, 18, 0, tzinfo=UTC),
+                             datetime(2027, 9, 15, 18, 0, tzinfo=UTC),
+                             datetime(2027, 11, 17, 19, 0, tzinfo=UTC)]
 
 
 def test_the_macro_window_runs_from_fifteen_minutes_before_to_forty_five_after():
@@ -140,8 +158,8 @@ def test_the_macro_window_runs_from_fifteen_minutes_before_to_forty_five_after()
     assert calendar.window(cpi + timedelta(minutes=45)) is None
     fomc = datetime(2026, 12, 9, 19, 0, tzinfo=UTC)
     assert calendar.window(fomc)["label"].startswith("FOMC statement")
-    assert not calendar.expired(datetime(2026, 12, 31, 23, 0, tzinfo=UTC))  # 18:00 New York.
-    assert calendar.expired(datetime(2027, 1, 1, 5, 0, tzinfo=UTC))  # 00:00 New York.
+    assert not calendar.expired(datetime(2027, 12, 31, 23, 0, tzinfo=UTC))  # 18:00 New York.
+    assert calendar.expired(datetime(2028, 1, 1, 5, 0, tzinfo=UTC))  # 00:00 New York.
 
 
 def test_an_invalid_calendar_file_is_refused(tmp_path):
@@ -149,7 +167,7 @@ def test_an_invalid_calendar_file_is_refused(tmp_path):
     for change in ({"version": "OTHER"}, {"timezone": "UTC"},
                    {"coverage": {"CPI": raw["coverage"]["CPI"]}},
                    {"events": [{"kind": "NFP", "date": "2026-11-06", "time": "08:30"}]},
-                   {"events": [{"kind": "CPI", "date": "2027-02-10", "time": "08:30"}]}):
+                   {"events": [{"kind": "CPI", "date": "2028-02-10", "time": "08:30"}]}):
         path = tmp_path / "calendar.json"
         path.write_text(json.dumps({**raw, **change}))
         with pytest.raises(ValueError, match="^MACRO_CALENDAR_INVALID$"):
