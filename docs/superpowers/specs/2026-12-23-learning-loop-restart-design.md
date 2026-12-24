@@ -1,6 +1,6 @@
 # Restart design: a paper-trading loop that learns from every new day
 
-**Status: proposed, waiting for the owner's approval. Nothing described here is built.**
+**Status: approved by the owner on 24 December 2026. Being built: see `docs/superpowers/plans/2026-12-24-learning-loop-simulation.md`.**
 Paper trading only. No part of this design can place a real-money order.
 
 Part 1 is for the owner. Part 2 holds the exact rules for whoever builds it.

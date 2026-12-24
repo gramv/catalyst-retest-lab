@@ -1,0 +1,622 @@
+# Learning Loop, Step 1 (Simulation) Implementation Plan
+
+> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
+
+**Goal:** One service that, every day and by itself, scans 33 coins, forecasts, judges ideas, trades a simulated account, grades everything on new days and asks the owner before adding risk or changing a rule.
+
+**Architecture:** A new package, `catalyst_lab.loop`, made of small modules: pure rules (no clock, no network), a few adapters (prices, unlock schedules, AI), and one engine that decides which steps are due and records each step once. Records go into the existing append-only ledger table `lab.managed_events` under `LOOP_*` kinds, so there is no database change and the old engine is not touched. One process serves the owner's page and runs the timer in two threads: an hourly one that never calls an AI, and a morning one that does.
+
+**Tech Stack:** Python ≥3.12, PostgreSQL through the existing `ManagedStore`, FastAPI, httpx, the official `anthropic` SDK (new dependency), pytest, ruff.
+
+**Spec:** `docs/superpowers/specs/2026-12-23-learning-loop-restart-design.md` (approved 2026-12-24). Read it first. Section numbers below refer to it. If this plan and the spec disagree, the spec wins; say so.
+
+## Global Constraints
+
+- Paper only. No module in `loop/` may import a broker client, hold a broker key or name an order endpoint.
+- Do not change the behaviour of any existing module. Allowed edits outside `loop/` are listed in the tasks.
+- Code runs the loop. AI answers only when called and cannot start, skip, repeat or edit a step (§16).
+- Every step is recorded once, under a fixed key for its day. Running it again finishes what is missing (§16).
+- A missing price, schedule or answer gives "unknown". It never counts as a pass and is never filled with a guess.
+- Money and prices are `Decimal`. Chances, readings and scores are `float`. Times are timezone-aware UTC.
+- Pure modules take `now` as an argument. Only `cli.py` and `page.py` may read the system clock.
+- Model names live in private settings and are stored with every answer. No model name in code, tests, docs or commits.
+- Nothing typed by an AI, read from a file or read from the web can record an owner's yes (§16).
+- All numbers come from `rules.py`. No rule number may be repeated as a literal in another module.
+- Text the owner reads is plain English: short sentences, no code names.
+- ruff clean (line length 100). Tests never touch the network. Run tests with `./run pytest <path> -q` as a non-root user, because PostgreSQL refuses root.
+- Every commit message ends with the two attribution lines in use on this branch.
+
+## Review Focus
+
+The five failures most likely to bite that the spec only implies. Each has a test in the task named.
+
+1. **The process dies after an AI call was paid for but before its step was recorded.** The answer must be reused, not bought again; a call with no recorded end must still count against the spending limits (Task 4).
+2. **The clocks change on 14 March 2027.** 07:00 and 08:00 stay New York times, a 7-day outcome still runs 08:00 to 08:00, and no hour runs twice (Tasks 1 and 6).
+3. **A coin trades so rarely that an hour has no candle.** No buy that hour, no crash, its grade is "unknown", and the other coins are still graded (Tasks 2, 5 and 6).
+4. **The scanner copies web text or a lesson into its memo**, including instructions aimed at the judge. The judge's packet carries only listed fields, as data, and a memo that quotes a lesson is not judged (Task 9).
+5. **The owner clicks yes twice, from an old page, or after 14 days.** Exactly one answer counts and an expired request stays a no (Tasks 11 and 13).
+
+## Builder's decisions
+
+The spec leaves these open or silent. They are choices, not tested results.
+
+| Topic | Decision |
+|---|---|
+| Price at an hour | The open of the Coinbase one-hour candle that starts at that hour. No candle, no price |
+| Simulated account | Starts at 100,000 dollars. All sizes are shares of it |
+| Spread per side, by 30-day median dollar volume | 100M and up 0.05%, 10M and up 0.10%, 1M and up 0.20%, below or unknown 0.35% |
+| Steady part | Trades a coin only when its target and holding differ by at least 0.5% of the account |
+| Idea size | The smaller of 2.5% of the account and the size that loses 0.25% at the exit price, costs included |
+| Spending order | Practice may use up to 60% of each limit; memos, judges and the weekly review 85%; news and forecasts 100% |
+| Tries | At most three per AI call, at least five minutes apart |
+| News | Forecasts stop waiting for news at 07:35 |
+| Calendar trigger | The memo is written the morning after an inflation release or Federal Reserve decision |
+| Missed memo day | The trigger carries over to the next morning only |
+| Weekly review | Sunday. Practice pairs: Tuesday, Thursday and Saturday |
+| Practice memos | Judged without web access, so the test repeats exactly |
+| Late review | A review waits until at least 90% of the mornings it covers are graded |
+| Answer served by another model | News, weekly review and practice writing accept it. Forecasts, memos and judges do not, because a new model is a new version |
+| Growing after a yes | Idea size doubles (5% each, 0.5% at risk). Still three open |
+
+**Not in this plan:** the Alpaca paper account (step 2), the second company's AI connection (written when the owner picks one; until then that judge is shown as "not set up" and no idea gets paper money), and writing a new improved scanner version (first possible after day 28).
+
+## File Structure
+
+```
+src/catalyst_lab/loop/
+  rules.py       every number, the coin list, the names of steps
+  model.py       shared data types (below)
+  days.py        New York days and hours
+  store.py       record-once ledger access, plus an in-memory twin for tests
+  settings.py    private settings from the environment
+  market.py      Coinbase daily and hourly prices
+  unlocks.py     unlock schedules + unlocks_handcheck_v1.json
+  facts.py       the frozen morning sheet
+  steady.py      the ten yes/no checks and target sizes
+  book.py        the simulated account, trading costs
+  protect.py     one-day limits, 15% protection, pauses
+  gates.py       the money gates and idea size
+  follow.py      what happened to an idea, funded or not
+  trader.py      hourly work and the steady trade
+  seats.py       what an AI seat is; the scripted stand-in
+  claude_seat.py the Anthropic connection
+  desk.py        paid AI calls: once only, limits, tries
+  scan.py        news session and the two forecasts
+  memo.py        memo days, the memo, completeness checks
+  judging.py     what a judge sees and how answers count
+  practice.py    practice memos with planted errors
+  grading.py     forecast grades
+  skill_test.py  groups, shuffles, simple rules
+  lessons.py     weekly review, fixed-form lessons
+  reviews.py     experiments, day 28/56/84 reviews, requests to the owner
+  engine.py      which steps are due; the morning
+  recheck.py     the separate calculation of grades; ten-day acceptance
+  page.py, page.html   the owner's page, sign-in, yes/no
+  cli.py         serve, tick, status, acceptance, recheck, rehearse
+tests/loop_kit.py       fake prices, clock and AI for all loop tests
+tests/test_loop_*.py    one file per module or pair of modules
+```
+
+### Shared types (`model.py`, created in Task 1; every task uses these)
+
+```python
+@dataclass(frozen=True)
+class DayBar:            # a finished 00:00-24:00 UTC day
+    day: date; high: Decimal; low: Decimal; close: Decimal; volume: Decimal
+@dataclass(frozen=True)
+class HourBar:
+    start: datetime; open: Decimal; high: Decimal; low: Decimal; close: Decimal
+@dataclass(frozen=True)
+class Idea:
+    idea_id: str         # "<memo day>-<coin>"
+    day: date; coin: str; kind: str
+    entry_max: Decimal; exit_price: Decimal; target: Decimal; hold_days: int
+    chance: float        # the scanner's own; never shown to a judge
+    draft: dict          # the whole memo entry as stored
+@dataclass(frozen=True)
+class Fill:
+    fill_id: str; part: str          # "steady" or "ideas"
+    coin: str; side: str             # "buy" or "sell"
+    qty: Decimal; price: Decimal; cost: Decimal   # cost in dollars, fee + spread
+    at: datetime; idea_id: str | None; reason: str
+@dataclass(frozen=True)
+class Verdict:
+    seat: str; answer: str           # "fund", "wait" or "reject"
+    chance: float; errors: tuple[dict, ...]; missing_evidence: str
+    questions: dict[str, bool]       # new_on_coinbase, binance_notice, removal_notice
+    reasons: str; wait: dict | None  # {"kind": "at_or_below"|"at_or_above"|"date", "value": str}
+@dataclass(frozen=True)
+class Gate:
+    name: str; ok: bool; reason: str
+@dataclass(frozen=True)
+class Followed:
+    status: str          # NOT_YET, NEVER_BOUGHT, OPEN, EXIT_HIT, TARGET_HIT, TIME_UP, UNKNOWN
+    bought_at: datetime | None; bought_price: Decimal | None
+    closed_at: datetime | None; closed_price: Decimal | None
+    result: float | None # per 1.00 at risk, after costs
+```
+
+### Record keys (`D` is the New York date of the 07:00 run)
+
+| Kind | Key |
+|---|---|
+| `LOOP_START` | `loop:start` |
+| `LOOP_FACTS`, `LOOP_NEWS`, `LOOP_VALUE`, `LOOP_PRICES`, `LOOP_STEADY`, `LOOP_MEMO`, `LOOP_DONE` | `loop:D:facts`, `news`, `value`, `prices`, `steady`, `memo`, `done` |
+| `LOOP_FORECAST` | `loop:D:forecast:<arm>` |
+| `LOOP_MISSED` | `loop:D:missed:<step>` |
+| `LOOP_GRADE` | `loop:D:grade:<1 or 7>:<arm>` |
+| `LOOP_AI` | `loop:ai:<call>:<try>:start`, `:done`, `:failed` |
+| `LOOP_FILL` | `loop:fill:<fill_id>` |
+| `LOOP_HOUR` | `loop:hour:<UTC hour>` |
+| `LOOP_PACKET`, `LOOP_VERDICT`, `LOOP_DECISION`, `LOOP_WAIT_MET`, `LOOP_FOLLOWED` | `loop:idea:<id>:packet`, `judge:<seat>`, `decision`, `wait-met`, `followed` |
+| `LOOP_LIMIT` | `loop:D:limit:<2 or 3>` |
+| `LOOP_LESSON`, `LOOP_LESSON_END` | `loop:lesson:<id>`, `loop:lesson:<id>:end` |
+| `LOOP_PRACTICE`, `LOOP_PRACTICE_ANSWER` | `loop:practice:<n>`, `loop:practice:<n>:<a or b>:<seat>` |
+| `LOOP_ROUND`, `LOOP_REVIEW` | `loop:round:<experiment>:<n>`, `loop:review:<experiment>:<n>:<28, 56 or 84>` |
+| `LOOP_UNLOCKS`, `LOOP_RECHECK` | `loop:unlocks:<ISO week>`, `loop:D:recheck` |
+| `LOOP_PAUSE`, `LOOP_ASK`, `LOOP_ANSWER` | `loop:pause:<scope>:<n>`, `loop:ask:<ask_id>`, `loop:ask:<ask_id>:answer` |
+
+---
+
+## Task 1: Ground: rules, days, records, settings
+
+**Files:**
+- Create: `src/catalyst_lab/loop/{__init__,rules,model,days,store,settings}.py`, `tests/loop_kit.py`
+- Test: `tests/test_loop_ground.py`
+
+**Interfaces:**
+- Produces, `rules.py`: `VERSION = "LEARNING_LOOP_V1"`, `COINS` (AAVE ADA ARB AVAX BAT BCH BONK BTC CRV DOGE DOT ETH FIL GRT HYPE LDO LINK LTC ONDO PAXG PEPE POL RENDER SHIB SKY SOL SUSHI TRUMP UNI WIF XRP XTZ YFI), `STEADY_COINS`, and the constants `STEADY_FULL 0.10`, `AVERAGES (20, 50, 100, 150, 200)`, `LOOKBACKS (28, 56, 90, 180, 365)`, `STEADY_MIN_TRADE 0.005`, `STEADY_STOP 0.15`, `IDEA_SIZE 0.025`, `IDEA_RISK 0.0025`, `MAX_OPEN 3`, `MAX_HOLD_DAYS 28`, `BTC_GATE 0.5`, `WORTH_MULTIPLE 2`, `IDEA_TYPES ("strength", "event", "pressure", "mispriced")`, `FEE 0.0025`, `SPREADS`, `DAY_STOP_BUYING 0.02`, `DAY_CLOSE_IDEAS 0.03`, `LEARNING_STOP 0.02`, `TYPE_MIN_IDEAS 20`, `AI_DAY_USD 15`, `AI_MONTH_USD 250`, `AI_SHARES {"practice": 0.60, "memo": 0.85, "forecast": 1.0}`, `REVIEW_DAYS (28, 56, 84)`, `REVIEW_LIMITS (2.96, 2.10, 1.71)`, `SHUFFLES 5000`, `GRADED_SHARE 0.9`, `ROUND_DAYS 84`, `MAX_ROUNDS 2`, `LESSON_DAYS 28`, `MAX_LESSONS 5`, `PRACTICE_PAIRS 24`, `PRACTICE_CATCHES 17`, `PRACTICE_FALSE_ALARMS 5`, `ASK_DAYS 14`, `WAIT_DAYS 7`, `UNLOCK_SHARE 0.05`, `UNLOCK_MIN_AGE_DAYS 30`, `UNLOCK_WINDOW_DAYS 7`, `UNLOCK_STALE_DAYS 14`, `BIG_MOVE 0.08`, `BACKGROUND_DAYS 28`, `CLEAN_DAYS 10`, `CLEAN_UNTOUCHED 9`.
+- Produces, `days.py`: `loop_day(now) -> date` (New York date of the latest 07:00 at or before `now`), `run_time(day) -> datetime`, `reference_time(day) -> datetime` (08:00 New York), `hour_floor(now) -> datetime`, `due_hours(after, now) -> list[datetime]`.
+- Produces, `store.py`: `LoopStore(managed_store)` and `MemoryStore()` with the same methods: `get(key) -> dict | None`; `put(kind, key, body, at) -> bool` (False and no change if the key exists; the first write wins); `all(kind) -> list[dict]` in write order; `once(kind, key, make, at) -> tuple[dict, bool]` (`make()` runs outside any transaction and only when the key is missing); `transaction()` yielding an object with `get`, `put` and `all` under one lock; `alone()` (a context manager that yields False if another process holds the loop). Each returned body carries `_key`, `_at` and `_recorded_at`.
+- Produces, `settings.py`: `LoopSettings.from_env(env) -> LoopSettings` with `database_url` (`LOOP_DATABASE_URL`), `owner_passphrase` (`LOOP_OWNER_PASSPHRASE`, at least 20 characters, never in `repr`), `start_cash` (`LOOP_START_CASH`, default 100000) and `seats: dict[str, SeatConfig]` from `LOOP_SEATS_JSON`; `SeatConfig(name, provider, model, effort, prices)`. Seat names: `scanner`, `judge_lead`, `judge_second`, `writer` (practice memos). A seat that is absent is "not set up", which is not an error.
+- Produces, `tests/loop_kit.py`: `Clock(start)` with `now()`, `move(**timedelta)`; `FakeMarket(seed, start, coins=COINS)` implementing Task 2's `Market` with repeatable prices, plus `drop_hour(coin, at)` and `set_hour(coin, at, open, high, low, close)`; `facts_sheet(day, **changes)` returning a complete valid sheet in Task 2's format.
+
+- [ ] **Step 1: Write the failing tests** in `tests/test_loop_ground.py`
+
+```python
+def test_the_day_starts_at_seven_in_new_york_in_winter_and_summer():
+    assert loop_day(datetime(2026, 12, 24, 11, 59, tzinfo=UTC)) == date(2026, 12, 23)
+    assert loop_day(datetime(2026, 12, 24, 12, 0, tzinfo=UTC)) == date(2026, 12, 24)
+    assert loop_day(datetime(2027, 6, 1, 11, 0, tzinfo=UTC)) == date(2027, 6, 1)
+
+def test_eight_oclock_follows_the_clock_change():
+    assert reference_time(date(2027, 3, 13)) == datetime(2027, 3, 13, 13, 0, tzinfo=UTC)
+    assert reference_time(date(2027, 3, 14)) == datetime(2027, 3, 14, 12, 0, tzinfo=UTC)
+    hours = due_hours(datetime(2027, 3, 14, 5, tzinfo=UTC), datetime(2027, 3, 14, 9, 30, tzinfo=UTC))
+    assert hours == [datetime(2027, 3, 14, h, tzinfo=UTC) for h in (6, 7, 8, 9)]
+
+def test_a_step_is_recorded_once_and_the_first_write_wins(any_store):   # both stores
+    assert any_store.put("LOOP_NEWS", "loop:2026-12-24:news", {"n": 1}, NOW)
+    assert not any_store.put("LOOP_NEWS", "loop:2026-12-24:news", {"n": 2}, NOW)
+    assert any_store.get("loop:2026-12-24:news")["n"] == 1
+
+def test_make_is_not_called_again_and_a_failed_make_records_nothing(any_store):
+    with pytest.raises(RuntimeError):
+        any_store.once("LOOP_NEWS", "k", failing, NOW)
+    assert any_store.get("k") is None
+    body, created = any_store.once("LOOP_NEWS", "k", lambda: {"n": 1}, NOW)
+    again, second = any_store.once("LOOP_NEWS", "k", failing, NOW)
+    assert (created, second, again["n"]) == (True, False, 1)
+
+def test_a_failed_transaction_leaves_nothing(any_store): ...      # put, raise, get is None
+def test_a_second_process_cannot_hold_the_loop(any_store): ...    # nested alone() yields False
+def test_the_passphrase_is_never_printed(): assert SECRET not in repr(LoopSettings.from_env(ENV))
+def test_a_missing_seat_is_not_an_error(): assert "judge_lead" not in LoopSettings.from_env(ENV).seats
+def test_the_list_has_33_coins(): assert len(set(COINS)) == len(COINS) == 33
+def test_nothing_in_the_loop_can_reach_a_broker(): ...
+    # parse every loop/*.py with ast: no import of alpaca, paper_execution, managed_broker,
+    # managed_execution, broker_runtime, execution; no "alpaca.markets" text
+```
+
+- [ ] **Step 2: Run them.** `./run pytest tests/test_loop_ground.py -q`. Expected: import errors.
+- [ ] **Step 3: Implement** the five modules and the kit to the interfaces above. `LoopStore` uses `ManagedStore.event` inside `ManagedStore.transaction` after its own existence check; `alone()` uses a session-level advisory lock with a number different from 719172026.
+- [ ] **Step 4: Run the tests and `./run ruff check src tests`.** Expected: all pass, clean.
+- [ ] **Step 5: Commit** "Learning loop: rules, days, records and settings".
+
+## Task 2: Prices, unlocks, calendar and the frozen morning sheet
+
+**Files:**
+- Create: `loop/market.py`, `loop/unlocks.py`, `loop/unlocks_handcheck_v1.json`, `loop/facts.py`
+- Modify: `src/catalyst_lab/macro_calendar_v1.json` (add dates), `src/catalyst_lab/history_bars.py` (`COINBASE_GRANULARITY` gains `"1Day": 86400`)
+- Test: `tests/test_loop_facts.py`; update the pinned dates in `tests/test_regime_gate.py`
+
+**Interfaces:**
+- Consumes: Task 1.
+- Produces, `market.py`: `Market` protocol: `daily(coin, last_day: date, count: int) -> list[DayBar]` (ascending, finished days only, gaps left out), `hour_open(coin, at) -> Decimal | None`, `hours(coin, start, end) -> list[HourBar]` (finished hours only). `CoinbaseMarket(reader, now: Callable)`. Raises `MarketDown(code)` when Coinbase cannot be read, which is different from "no candle".
+- Produces, `unlocks.py`: `parse_schedule(document) -> list[Unlock]`, `Unlock(day, share)`; `UnlockBook.from_records(records, handcheck, now)`, `.status(coin) -> "scheduled" | "none_known" | "unknown" | "stale"`, `.next_large(coin, after: date) -> Unlock | None`; `fetch_schedules(client) -> dict` stored weekly as `LOOP_UNLOCKS` `loop:unlocks:<ISO week>`; `SLUGS: dict[str, str]`.
+- Produces, `facts.py`: `build_facts(day, now, market, unlocks, calendar) -> dict`:
+
+```python
+{"day": "2026-12-24", "frozen_at": iso, "missing": [str],
+ "coins": {coin: {"price": str|None, "close": str|None, "ret1": float|None, "ret7":…, "ret28":…,
+   "ret90":…, "vol90": float|None, "dvol30": float|None, "high20": float|None,
+   "reading": float|None, "days_listed": int, "side_cost": float,
+   "unlock": {"status": str, "next_large": "YYYY-MM-DD"|None, "share": float|None}}},
+ "market": {"btc_reading": float|None, "btc_reading_before": float|None, "eth_reading": float|None,
+   "btc_move_1d": float|None},
+ "calendar": {"expired": bool, "event_today": bool, "event_yesterday": bool,
+   "next_14_days": [{"date": str, "kind": str, "label": str}]}}
+```
+
+  `vol90` is the sample standard deviation of daily log returns over 90 days (at least 20), `dvol30` the median of close × volume over 30 days (at least 20), `high20` the close divided by the highest close of the last 20 days. `side_cost` is `FEE` plus the spread tier.
+
+- [ ] **Step 1: Failing tests**
+
+```python
+def test_a_large_unlock_counts_insiders_and_private_investors_only():
+    # 100 unlocked at start, day 0; day 200: insiders 4 + privateSale 2 + noncirculating 50
+    assert parse_schedule(doc)[0] == Unlock(day=DAY_200, share=pytest.approx(0.06))
+def test_unlocks_in_the_first_30_days_and_under_5_percent_are_ignored(): ...
+def test_a_coin_with_no_schedule_and_no_hand_check_is_unknown(): ...
+def test_a_schedule_older_than_14_days_is_stale(): ...
+def test_every_one_of_the_33_coins_has_a_slug_or_a_hand_check_entry(): ...
+def test_the_calendar_covers_2027():
+    calendar = MacroCalendar.load()
+    assert calendar.covers_through == date(2027, 12, 31)
+    # CPI: 13 Jan, 11 Feb, 10 Mar, 13 Apr, 12 May, 10 Jun, 14 Jul, 11 Aug, 14 Sep, 14 Oct, 10 Nov, 10 Dec
+    # Fed: 27 Jan, 17 Mar, 28 Apr, 9 Jun, 28 Jul, 15 Sep, 27 Oct, 17 Nov
+def test_the_sheet_uses_only_finished_days(): ...          # a candle for the running UTC day is not used
+def test_a_coin_with_no_candle_this_hour_has_no_price_and_the_rest_do(): ...
+def test_btc_reading_before_is_yesterdays(): ...
+def test_when_coinbase_is_down_the_sheet_is_not_built():   # MarketDown propagates; nothing guessed
+def test_costs_follow_volume():  # 200M 0.0030, 20M 0.0035, 2M 0.0045, 0.5M and None 0.0060
+```
+
+- [ ] **Step 2:** Run, expect import errors. **Step 3:** Implement. Calendar sources to cite in the file: the White House "Principal Federal Economic Indicators for 2027" schedule and the Federal Reserve's meeting calendar, both read 2026-12-24; keep the "must be extended" note and the tentative marks.
+- [ ] **Step 4: Hand check.** For ADA, BCH, BONK, PAXG, PEPE, RENDER, SHIB, WIF and XRP, find a primary source for whether insiders or private investors have a large unlock ahead. Write `{"coin", "status": "none_known" | "unknown", "reason", "sources": [url], "checked": "2026-12-24"}`. If the evidence is not clear, the status is `unknown`.
+- [ ] **Step 5:** Run `tests/test_loop_facts.py tests/test_regime_gate.py tests/test_history_test.py`, ruff, commit "Learning loop: prices, unlocks, calendar and the morning sheet".
+
+## Task 3: The steady part, the simulated account and the protections
+
+**Files:** Create `loop/steady.py`, `loop/book.py`, `loop/protect.py`. Test: `tests/test_loop_money.py`
+
+**Interfaces:**
+- Produces, `steady.py`: `reading(closes: list[Decimal]) -> float | None` (needs 366 closes), `targets(readings: dict[str, float | None]) -> dict[str, Decimal | None]`, `trades(targets, held: dict[str, Decimal], value: Decimal) -> dict[str, Decimal]` (signed dollars; nothing for a coin with no reading).
+- Produces, `book.py`: `side_cost(dvol30: float | None) -> Decimal`; `Book.from_fills(start_cash, fills)` with `.cash`, `.held(part) -> dict[str, Decimal]` (quantity), `.value(prices) -> Decimal | None`, `.gain(part, prices, since: datetime | None) -> Decimal | None`, `.open_ideas() -> dict[str, Fill]`; `buy(part, coin, dollars, price, cost_rate, at, idea_id, reason) -> Fill`, `sell(part, coin, qty, …) -> Fill`. A buy is priced at `price`, with `cost = dollars × cost_rate` taken from cash. `value` is None if a held coin has no price.
+- Produces, `protect.py`: `day_loss(value_at_run, value_now) -> float`; `steady_fall(gains: list[Decimal], account: Decimal) -> float` (the fall of the steady part's running gain from its best point, as a share of the account); `learning_loss(gain, account_at_start) -> float`; `losing_type(results: list[float], seed: str) -> bool` (at least 20 results and the 95th percentile of 5,000 resampled averages below zero).
+
+- [ ] **Step 1: Failing tests**
+
+```python
+def test_reading_counts_the_ten_checks():
+    assert reading(rising(366)) == 1.0 and reading(falling(366)) == 0.0
+    assert reading(rising(365)) is None
+def test_reading_matches_a_hand_worked_mixed_case(): ...   # one series, expected value worked in the comment
+def test_target_is_ten_percent_at_a_full_reading(): assert targets({"BTC": 0.1, "ETH": 1.0}) == {"BTC": D("0.01"), "ETH": D("0.10")}
+def test_a_small_difference_is_left_alone():               # held 9.6%, target 10% -> no trade; 9.5% -> trade
+def test_an_unknown_reading_trades_nothing_and_sells_nothing(): ...
+def test_cash_and_costs_add_up():                          # buy 10,000 at 0.003, price unchanged: value = 100,000 - 30
+def test_the_two_parts_are_counted_apart(): ...
+def test_value_is_unknown_when_a_held_coin_has_no_price(): ...
+def test_nineteen_bad_results_do_not_pause_a_type_and_twenty_do(): ...
+def test_twenty_mixed_results_do_not_pause_a_type(): ...
+def test_steady_fall_is_measured_from_its_best_point():    # gains 0, 5000, -10000 on 100,000 -> 0.15
+```
+
+- [ ] **Step 2:** Run, expect failure. **Step 3:** Implement. **Step 4:** Run, ruff. **Step 5:** Commit "Learning loop: steady part, simulated account and protections".
+
+## Task 4: AI seats, the Anthropic connection and paid calls
+
+**Files:** Create `loop/seats.py`, `loop/claude_seat.py`, `loop/desk.py`. Modify `pyproject.toml`, `uv.lock`, `deploy/requirements.managed.txt` (regenerate with the `uv export` command in its header). Test: `tests/test_loop_seats.py`, `tests/test_loop_desk.py`
+
+**Interfaces:**
+- Produces, `seats.py`: `SeatRequest(call: str, seat: str, system: str, prompt: str, schema: dict, web: bool, max_tokens: int, other_model_ok: bool)`; `Page(url, title, text: str | None)`; `SeatReply(data: dict, model: str, served_model: str, pages: tuple[Page, ...], usage: dict, cost_usd: Decimal)`; `SeatError(code: str, again: bool, cost_usd: Decimal = 0)`; `Seat` protocol `ask(request) -> SeatReply`; `ScriptedSeat(answers: Callable[[SeatRequest], dict])`; `version_id(config: SeatConfig, prompt_version: str) -> str`.
+- Produces, `claude_seat.py`: `ClaudeSeat(config, client)`.
+- Produces, `desk.py`: `Desk(store, seats, now)`, `.ask(day, request, priority) -> SeatReply` with `priority` one of `practice`, `memo`, `forecast`; `.spent(day) -> Decimal`, `.spent_month(day) -> Decimal`; raises `Blocked(code)` with `SEAT_NOT_SET_UP`, `VERSION_NOT_APPROVED`, `DAY_LIMIT`, `MONTH_LIMIT`, `NO_TRIES_LEFT`, `TRY_LATER`.
+- Rules for `ClaudeSeat`: re-read the `claude-api` skill before writing it. Official SDK, streamed, final message collected; `output_config` with `format` (JSON schema) and an explicit `effort`; no forced tool choice; no sampling settings; web access through the server-side search and fetch tools, continuing on `pause_turn` with every earlier paused reply kept; the JSON is read from the last text block; `refusal`, `max_tokens` and `schema_enforcement_failed` become a `SeatError`; server-side fallbacks only when `other_model_ok`; if the served model differs and that flag is off, the answer is a `SeatError`; cost from the usage numbers and the prices in settings, doubled when another model served it.
+- Rules for `Desk`: write `:start` with the reserved cost before the call; reserved cost = the request's `max_tokens` at the output price plus a fixed allowance for input and searches per request kind; a start with no end counts at its reserved cost; a recorded `:done` is returned without a new call.
+
+- [ ] **Step 1: Failing tests** (the SDK is tested through a fake client object; no network)
+
+```python
+def test_a_paid_answer_is_reused_after_a_crash():        # Review Focus 1
+    desk.ask(DAY, request, "memo"); Desk(store, seats, now).ask(DAY, request, "memo")
+    assert seat.calls == 1
+def test_a_call_that_never_ended_still_counts():         # seat raises KeyboardInterrupt
+    assert Desk(store, seats, now).spent(DAY) == reserved
+def test_practice_stops_first_then_memos_then_forecasts():
+    # spent 9.01 of 15: practice blocked, memo allowed; 12.76: memo blocked, forecast allowed; 15: all blocked
+def test_the_month_limit_blocks_forecasts_too(): ...
+def test_three_tries_five_minutes_apart(): ...           # TRY_LATER, then NO_TRIES_LEFT
+def test_a_model_that_was_not_approved_is_not_called(): ...  # LOOP_START pins version ids; Task 11 adds approved ones
+def test_an_answer_from_another_model_is_refused_for_forecasts(): ...
+def test_paused_turns_are_continued_with_every_earlier_reply(): ...
+def test_refusal_cut_short_and_wrong_format_become_errors(): ...
+def test_opened_pages_are_kept_with_their_addresses(): ...
+def test_the_key_never_appears_in_an_error_or_a_record(): ...
+```
+
+- [ ] **Step 2:** Run, expect failure. **Step 3:** Add the dependency, regenerate the pinned list, implement. **Step 4:** Run these plus `tests/test_local_stack.py tests/test_build_release.py`, ruff. **Step 5:** Commit "Learning loop: AI seats and spending limits".
+
+## Task 5: Gates, idea size and following an idea
+
+**Files:** Create `loop/gates.py`, `loop/follow.py`. Test: `tests/test_loop_ideas.py`
+
+**Interfaces:**
+- Consumes: Tasks 1 and 2 (`Market`, facts sheet), `book.side_cost`.
+- Produces, `gates.py`: `expected_gain(chance, price, target, exit_price) -> float`; `idea_dollars(value, price, exit_price, cost_rate, grown: bool) -> Decimal`; `GateInputs(now, price, facts, verdicts: dict[str, Verdict], judges_passed: bool, open_coins: frozenset[str], paused: str | None, day_limit: bool)`; `check_gates(idea, inputs) -> list[Gate]`, always the same names in the same order: `both_judges`, `judges_tested`, `followed_only` (BTC and ETH), `price`, `worth_it`, `market`, `unlock`, `calendar`, `room`, `not_paused`, `day_limit`, `facts_complete`.
+- Produces, `follow.py`: `follow(idea, decided_at, hours: list[HourBar], cost_rate, now) -> Followed`. It buys at the first hour after `decided_at` whose open is at or below `entry_max`, up to but not including the next morning's 07:00 run. From the hour it bought: if a candle's low reaches the exit, it sells at the lower of that candle's open and the exit price; else if the high reaches the target, at the target; the exit is checked first. At `hold_days` it sells at the first open at or after that time, or is `UNKNOWN` if there is none within 24 hours. `result = (sold × (1 − cost) − bought × (1 + cost)) / (bought − exit_price)`.
+
+- [ ] **Step 1: Failing tests**
+
+```python
+def test_worth_it_uses_the_lower_judge_and_twice_the_cost():
+    # price 100, target 120, exit 92, side cost 0.004 -> round trip 0.008, needed 0.016
+    # chances 0.60 and 0.35: 0.35*0.20 - 0.65*0.08 = 0.018 -> pass; 0.34: 0.0152 -> fail
+def test_size_loses_a_quarter_percent_at_most():
+    # exit 4% away, side cost 0.003, account 100,000 -> 2,500; exit 20% away -> loss at exit is 250 or less
+def test_every_missing_fact_blocks():                     # parametrised: reading, unlock unknown, stale, calendar expired, price None
+def test_the_trade_must_end_before_the_unlock_week():     # unlock in 20 days: hold 12 passes, 13 fails
+def test_no_buying_on_release_days(): ...
+def test_bitcoin_and_ether_are_followed_only(): ...
+def test_one_judge_is_not_enough(): ...                   # missing, wait, reject, or a "yes" to a fixed question
+def test_the_exit_comes_first_in_the_same_hour(): ...
+def test_a_gap_fills_at_the_worse_price(): ...
+def test_never_cheap_enough_is_never_bought(): ...        # and result is None
+def test_hours_without_a_candle_are_skipped(): ...        # Review Focus 3
+def test_the_result_after_costs_matches_a_hand_worked_case(): ...
+```
+
+- [ ] **Step 2:** Run, expect failure. **Step 3:** Implement. **Step 4:** Run, ruff. **Step 5:** Commit "Learning loop: money gates and following every idea".
+
+## Task 6: Grades and the skill test
+
+**Files:** Create `loop/grading.py`, `loop/skill_test.py`. Test: `tests/test_loop_grading.py`
+
+**Interfaces:**
+- Produces, `grading.py`: `grade(forecast: dict[str, float], start: dict[str, str | None], end: dict[str, str | None]) -> dict` with `median` (of the coins that have both prices), `coins: {coin: {"move": float | None, "right": 1.0 | 0.5 | 0.0 | None}}`, `score: float | None`, `graded: int`. A forecast's side is its sign against the scanner's own middle chance that day; being exactly at a middle counts half.
+- Produces, `skill_test.py`: `side(values: dict[str, float]) -> dict[str, int]`; `make_groups(vol90, dvol30) -> list[list[str]]` (three by calmness, each split in two by volume; earlier groups take the extra coin; a coin missing either number goes with the highest volatility and smallest volume); `Morning(day, sides: dict[str, int], moved: dict[str, int | None], rivals: dict[str, dict[str, int]])`; `RIVALS = ("calm", "large", "near_high", "last_month_weak")` with `rival_sides(facts) -> dict`; `shuffle_test(mornings, groups, seed, shuffles) -> Shuffled(score, mean, sd, distance)`; `judge_scanner(mornings, groups, review_day, seed) -> dict` with `result` one of `PASS`, `FAIL`, `NOT_YET`; `judge_lessons(...)`, the same test on the difference of the two scanners' sides, without rivals; `lean(mornings) -> dict[str, float]` (share of placements shared with each simple rule).
+- One shuffle is one swap of whole forecast histories within each group for the whole round. Build the 33×33 table of average agreement first, then each shuffle is 33 look-ups; plain Python is fast enough and numpy is not a dependency.
+
+- [ ] **Step 1: Failing tests**
+
+```python
+def test_a_seven_day_grade_across_the_clock_change(): ...          # Review Focus 2: 8 March to 15 March, 08:00 both ends
+def test_a_missing_price_is_unknown_and_the_rest_are_graded():     # Review Focus 3
+def test_the_middle_coin_counts_half(): ...
+def test_groups_are_6_5_6_5_6_5(): ...
+def test_shuffles_match_every_possible_swap_on_a_small_case():     # 2 groups of 3: compare mean and sd with all 36 swaps
+def test_a_perfect_scanner_passes_and_a_backwards_one_fails(): ...
+def test_beating_the_shuffles_is_not_enough_without_beating_the_simple_rules(): ...
+def test_day_28_never_fails_anyone(): ...
+def test_the_same_records_give_the_same_answer(): ...              # seed comes from the round's key
+def test_two_identical_scanners_are_not_yet(): ...                 # sd is zero: no division, NOT_YET
+```
+
+- [ ] **Step 2:** Run, expect failure. **Step 3:** Implement. **Step 4:** Run, ruff; 5,000 shuffles over 77 mornings must take under 5 seconds. **Step 5:** Commit "Learning loop: grades and the skill test".
+
+## Task 7: News and the two forecasts
+
+**Files:** Create `loop/scan.py`. Test: `tests/test_loop_scan.py`
+
+**Interfaces:**
+- Consumes: `Desk`, `SeatRequest`, facts sheet, `lessons.shown(...)` text lines (Task 8), open ideas.
+- Produces: `NEWS_PROMPT_VERSION`, `FORECAST_PROMPT_VERSION`; `ask_news(day, facts, desk) -> dict` with `items: [{"what", "coins", "when", "url"}]` and `pages`; `ask_forecast(day, arm, facts, news, lesson_lines, open_ideas, desk) -> dict` with `market_view`, `cash_better: bool`, `what_changed`, `forecasts: {coin: {"p7": float, "p1": float}}`, `open_ideas: [{"idea_id", "broken": bool, "condition", "url"}]`, `lessons_shown`; `check_forecast(data, open_ideas, news) -> list[str]`.
+- Both arms send the same text except for the lessons block. No web access for forecasts. A news item whose address was not among the opened or returned pages is dropped and counted. The prompt follows §4: market first, then what changed and who must act, then every coin, then open ideas; it says that 50% is a normal answer.
+
+- [ ] **Step 1: Failing tests**
+
+```python
+def test_the_two_scanners_get_the_same_facts_except_the_lessons(): ...   # diff of the two prompts is the lessons block only
+def test_a_forecast_needs_all_33_coins_and_real_chances(): ...           # missing, extra, 1.2, NaN -> problems listed
+def test_forecasts_never_ask_for_the_web(): assert request.web is False
+def test_news_without_a_page_behind_it_is_dropped(): ...
+def test_an_idea_can_only_be_called_broken_by_its_own_written_condition_and_a_saved_page(): ...
+def test_web_text_is_marked_as_data(): ...    # news appears only inside the JSON data block
+```
+
+- [ ] Steps 2 to 5: run and see it fail, implement, run and ruff, commit "Learning loop: news session and two scanners".
+
+## Task 8: Lessons
+
+**Files:** Create `loop/lessons.py`. Test: `tests/test_loop_lessons.py`
+
+**Interfaces:**
+- Produces: `FEATURES = ("vol90", "dvol30", "high20", "ret7", "ret28", "ret90", "reading")`; `Lesson(lesson_id, feature, part: "top"|"bottom", says: "beat"|"lag", why, day, ends)`; `ask_review(day, week, desk) -> list[Lesson]` where `week` holds last week's grades, rejected ideas and their results, and the biggest moves missed; `accept(proposed, active) -> list[Lesson]` (free places only, five at most, no repeat of an active feature and part); `lesson_day_right(lesson, facts, grade) -> bool | None` (more than half of that third of the coins were on the predicted side over 7 days); `close(lesson, days: list[bool | None]) -> "renew" | "drop"` (renew only if right on more than half of its graded days); `shown(lessons, scores) -> list[str]`, each line written by code and ending "Not proven."
+
+- [ ] **Step 1: Failing tests**
+
+```python
+def test_only_fixed_form_lessons_are_accepted(): ...
+def test_a_sixth_lesson_waits(): ...
+def test_right_half_the_time_is_dropped_and_right_more_often_is_renewed(): ...   # 10 of 20 drop, 11 of 20 renew
+def test_a_day_with_no_grade_does_not_count(): ...
+def test_every_shown_lesson_says_not_proven(): ...
+def test_a_lesson_ends_after_28_days(): ...
+```
+
+- [ ] Steps 2 to 5 as above; commit "Learning loop: lessons that can be graded".
+
+## Task 9: The memo and the judges
+
+**Files:** Create `loop/memo.py`, `loop/judging.py`. Test: `tests/test_loop_memo.py`, `tests/test_loop_judging.py`
+
+**Interfaces:**
+- Consumes: Tasks 1, 2, 4, 7; lesson lines from Task 8 for the leak check.
+- Produces, `memo.py`: `memo_reasons(day, facts, waits_met: list[str], carried: list[str]) -> list[str]`; `ask_memo(day, facts, news, reasons, forecast, back_again: list[dict], desk) -> dict` (web allowed) with `view`, `no_trade_reason`, `ideas` (0 to 3); `check_draft(draft, facts, pages) -> list[str]`; `render(text, figures) -> str`; `to_idea(day, draft) -> Idea`. An incomplete draft goes back once with its problems listed; if still incomplete it is stored with `judged: false`.
+- A draft has: `coin`, `kind`, `view`, `why_wrong`, `expected`, `contrary` (`claim`, `url` or `fact`), `breaks_if` (1 to 4 conditions), `entry_max`, `exit_price`, `target`, `hold_days`, `round_trip_cost`, `event_plan` (a plan per outcome, or null), `chance`, and `figures: [{"id", "label", "value", "fact" | "url"}]`. Prose refers to figures as `[[id]]`; `render` fills them in. A figure with a `fact` path must equal the sheet.
+- Produces, `judging.py`: `PACKET_FIELDS` (the approved list; no author, `chance`, lessons or past results); `packet(idea, facts) -> dict`; `quotes_a_lesson(packet, lesson_lines) -> bool` (a lesson id or any six words in a row); `ask_judge(seat, idea, packet, desk, web: bool) -> Verdict`; `answer(verdict) -> str` (a "yes" to a fixed question turns any answer into `reject`); `ERROR_KINDS = ("wrong_figure", "wrong_date", "missing_cost", "broken_limit", "missing_contrary", "other")`; `wait_met(wait, hours, now) -> bool`.
+
+- [ ] **Step 1: Failing tests**
+
+```python
+def test_memo_days():  # Monday; reading 0.5 crossed either way; move of 8.1% but not 8.0%; a met wait; the day after a release; none -> []
+def test_an_empty_memo_is_normal(): ...
+def test_each_missing_part_is_named(): ...               # parametrised over every required field
+def test_exit_below_entry_below_target(): ...
+def test_a_figure_that_differs_from_the_sheet_is_a_problem(): ...
+def test_an_incomplete_idea_goes_back_once_only(): ...
+def test_the_judge_sees_only_listed_fields():
+    draft["secret_note"] = "PLANTED"; draft["chance"] = 0.71
+    text = json.dumps(packet(to_idea(DAY, draft), facts))
+    assert "PLANTED" not in text and "0.71" not in text and "lesson" not in text.lower()
+def test_a_memo_that_quotes_a_lesson_is_not_judged(): ...          # Review Focus 4
+def test_instructions_in_web_text_stay_inside_the_data_block(): ... # Review Focus 4
+def test_a_yes_to_any_fixed_question_rejects(): ...
+def test_wait_is_met_by_price_or_date_within_seven_days_only(): ...
+```
+
+- [ ] Steps 2 to 5 as above; commit "Learning loop: trading memo and judges".
+
+## Task 10: Practice memos
+
+**Files:** Create `loop/practice.py`. Test: `tests/test_loop_practice.py`
+
+**Interfaces:**
+- Consumes: `memo.check_draft`, `judging.packet`, `ask_judge`, `Desk`.
+- Produces: `PLANTS = ("wrong_figure", "wrong_date", "missing_cost", "broken_limit", "missing_contrary")`; `plant(draft, kind, seed) -> tuple[dict, dict]` (the changed draft and `{"field", "kind"}`); `write_pair(n, day_a, day_b, sheets, desk) -> dict` (the `writer` seat writes a memo per day; code checks every figure; one is planted; order is random from the seed); `next_days(used, saved) -> tuple[date, date] | None`; `caught(answer, planted) -> bool`; `false_alarm(answer) -> bool`; `standing(answers) -> dict` with `pairs`, `catches`, `false_alarms`, `result` one of `PASS`, `FAIL`, `GOING`.
+
+- [ ] **Step 1: Failing tests**
+
+```python
+def test_each_kind_of_error_changes_only_its_field(): ...      # parametrised over PLANTS; the fact sheet is unchanged
+def test_a_pair_uses_two_different_unused_days(): ...
+def test_a_catch_needs_the_right_field_and_kind(): ...
+def test_any_reported_error_on_a_clean_memo_is_one_false_alarm(): ...
+def test_rejecting_a_clean_memo_is_not_a_false_alarm(): ...
+def test_24_pairs_with_17_catches_and_5_false_alarms_pass(): ...  # 16/5 and 17/6 fail; 23 pairs is GOING
+def test_the_answer_key_never_reaches_the_judge(): ...
+```
+
+- [ ] Steps 2 to 5 as above; commit "Learning loop: practice memos for the judges".
+
+## Task 11: Experiments, reviews and requests to the owner
+
+**Files:** Create `loop/reviews.py`. Test: `tests/test_loop_reviews.py`
+
+**Interfaces:**
+- Consumes: Tasks 1, 3, 6, 8 and 10 through records in the store.
+- Produces: `Arm(name, version, lessons: bool, role: "official"|"challenger"|"background")`; `arms(store, day) -> list[Arm]`; `start_rounds(store, day)` (first round starts on the first of ten clean days; the lessons round starts on the first morning with an active lesson, not before that); `due_reviews(store, day) -> list[tuple[str, int, int]]`; `run_review(store, day, experiment, round_no, review_day) -> dict`; `open_asks(store, now) -> list[dict]`; `ask(store, what, detail, now) -> str`; `record_answer(store, ask_id, yes, now) -> bool`; `approved(store, what, detail) -> bool`; `pauses(store, now) -> dict[str, str]`; `add_pause(store, scope, reason, now)`; `is_grown(store) -> bool`.
+- What can be asked: `grow`, `restart_steady`, `restart_ideas`, `restart_type`, `lessons_take_over`, `new_version`. `record_answer` is called only by `page.py`; a test asserts that by scanning imports and calls.
+- Results follow the table in §7. `grow` is asked only after a scanner `PASS` and at least 20 counted ideas with an average above zero. After `lessons_take_over`, the old official arm becomes `background` for 28 days, and `not_holding(store, day) -> bool` is true when it scores higher than the new one over those days.
+- A new version, whether it replaces a failed scanner or comes from a new model in settings, starts two new arms, with and without lessons, both at day zero.
+
+- [ ] **Step 1: Failing tests**
+
+```python
+def test_day_28_uses_the_first_21_mornings(): ...
+def test_a_review_waits_for_90_percent_of_its_mornings(): ...
+def test_round_two_uses_only_its_own_days_and_new_groups(): ...
+def test_a_failed_scanner_stops_money_for_new_ideas_but_not_forecasts(): ...
+def test_growing_is_not_asked_without_20_ideas_that_made_money(): ...
+def test_a_request_expires_after_14_days_and_stays_a_no(): ...        # Review Focus 5
+def test_a_second_answer_changes_nothing(): ...                       # Review Focus 5
+def test_a_yes_covers_only_the_named_change(): ...                    # yes to one version does not approve another
+def test_a_new_model_in_settings_is_not_used_until_a_yes(): ...       # and starts at day zero after it
+def test_restarting_ideas_starts_the_loss_count_again(): ...
+def test_after_a_takeover_the_old_scanner_runs_28_more_days(): ...   # and not_holding is reported if it scores higher
+def test_a_replacement_starts_with_and_without_lessons_at_day_zero(): ...
+```
+
+- [ ] Steps 2 to 5 as above; commit "Learning loop: experiments, reviews and owner requests".
+
+## Task 12: The hourly work and the morning
+
+**Files:** Create `loop/trader.py`, `loop/engine.py`. Test: `tests/test_loop_trader.py`, `tests/test_loop_engine.py`
+
+**Interfaces:**
+- Consumes: everything above.
+- Produces, `trader.py`: `run_hour(store, market, now) -> dict`; `trade_steady(store, market, day, now) -> dict`. Each reads the book, decides and writes its fills in one `store.transaction()`, with fill ids fixed by what caused them (`<day>:steady:<coin>`, `<idea_id>:buy`, `<idea_id>:sell`).
+- Order inside `run_hour`: exits of open trades, unlock window sales, one-day limits, steady protection, learning pause and type pauses, new buys, waits, then results of followed ideas. If the last recorded hour is more than one hour back, an exit that was reached in between fills at the first price now (§12).
+- Produces, `engine.py`: `Loop(store, market, desk, unlock_source, calendar, settings)`; `.tick(now, started_by: "timer" | "person") -> list[str]` (names of steps finished); `.hourly(now)`; `steps(day, now, store) -> list[StepState(name, state: "done"|"due"|"later"|"missed"|"blocked", reason)]`.
+- Morning order: `facts` (which first downloads the unlock schedules if the saved ones are 7 days old or more), `value`, `news`, `forecast:<arm>` (stored before 08:00 or marked missed), `prices`, `grades`, `steady`, `memo`, `judges`, `decision`, `weekly` (Sunday), `practice` (Tuesday, Thursday, Saturday), `reviews`, `recheck`, `done`. A blocked or missed AI step never stops the steps after it. A forecast is stored only if the clock, read again just before the write, is still before 08:00.
+
+- [ ] **Step 1: Failing tests** (`MemoryStore`, `FakeMarket`, `ScriptedSeat`, fake clock)
+
+```python
+def test_a_full_quiet_day(): ...                 # every step done; two forecasts of 33; no fills except steady
+def test_stopping_at_every_point_loses_and_repeats_nothing():
+    # run one Monday with an idea; then again, raising after the k-th write for every k, restarting each time;
+    # the final records equal the uninterrupted run (ignoring times) and the AI was paid the same number of times
+def test_a_forecast_finished_at_0801_is_missed_and_never_filled_in(): ...
+def test_a_late_start_at_noon_trades_steady_and_marks_forecasts_missed(): ...
+def test_no_ai_key_still_runs_steady_exits_and_limits(): ...
+def test_an_approved_idea_is_bought_at_the_next_hour_and_expires_at_the_next_morning(): ...
+def test_a_rejected_idea_is_followed_to_its_result(): ...
+def test_the_best_idea_goes_first_when_places_are_short(): ...
+def test_a_2_percent_day_stops_buying_and_3_percent_closes_ideas_but_not_steady(): ...
+def test_limits_stay_on_until_a_morning_succeeds(): ...
+def test_an_exit_during_a_three_hour_outage_fills_at_the_first_price_after(): ...
+def test_a_newly_announced_unlock_sells_when_its_window_opens(): ...
+def test_a_broken_condition_with_a_saved_page_closes_the_trade_early(): ...  # the followed result keeps the first plan
+def test_a_wait_that_is_met_comes_back_once_through_both_judges(): ...       # a second wait on it does not
+def test_a_missed_memo_day_carries_to_the_next_morning_only(): ...
+def test_steady_protection_goes_to_cash_and_asks(): ...
+def test_twelve_days_including_a_clock_change_grade_themselves(): ...
+```
+
+- [ ] Steps 2 to 5 as above, running the ledger-backed store once in `test_a_full_quiet_day`; commit "Learning loop: the hour and the morning".
+
+## Task 13: The owner's page
+
+**Files:** Create `loop/page.py`, `loop/page.html`. Test: `tests/test_loop_page.py`
+
+**Interfaces:**
+- Produces: `create_loop_app(store, settings, clock, status: Callable[[], dict]) -> FastAPI` with `GET /health` (open; says only whether the timer is alive), `GET /signin`, `POST /signin`, `POST /signout`, `GET /` and `POST /answer`; `page_data(store, now) -> dict`, separate from the HTML so it can be tested.
+- Sign-in: the passphrase, compared in constant time; five wrong tries lock sign-in for 15 minutes; a signed, http-only, same-site-strict cookie for 12 hours, marked secure unless the host is local. `POST /answer` needs the cookie and a one-use form token bound to that request id.
+- The page shows, in this order (§9): did every step run (missed in red, with the reason); money (value, steady, ideas, cash, and why cash); waiting for your yes or no; today's forecasts beside how past ones did against the simple rules; ideas with both judges' answers and what happened next, including rejected ones; the experiments, days left, versions and rounds tried, any lean; the judges' practice score; trades closed early today and why; lessons, each marked "not proven"; "gain not holding" where it applies; AI cost today and this month. No scripts and no outside resources. All text escaped.
+
+- [ ] **Step 1: Failing tests**
+
+```python
+def test_nothing_is_shown_without_signing_in(): ...
+def test_wrong_passphrases_lock_the_door(): ...
+def test_answering_needs_a_fresh_form(): ...                 # no cookie, no token, reused token, token of another request
+def test_an_expired_request_cannot_be_approved(): ...        # Review Focus 5
+def test_a_missed_step_is_red_the_same_day(): ...
+def test_ai_text_is_escaped(): ...                           # an idea view holding <script> comes out as text
+def test_a_rehearsal_is_labelled_on_every_page(): ...
+def test_the_page_says_why_the_money_is_in_cash(): ...
+```
+
+- [ ] Steps 2 to 5 as above. Then open it in a browser with a rehearsal's records at phone and desktop width and fix what looks wrong. Commit "Learning loop: the owner's page".
+
+## Task 14: The separate calculation and the ten-day test
+
+**Files:** Create `loop/recheck.py`. Test: `tests/test_loop_recheck.py`
+
+**Interfaces:**
+- Produces: `recheck(records: list[dict], market) -> list[str]` (differences, empty when all agree) and `acceptance(records, now) -> dict` with one entry per line of §10 step 1 and `first_clean_day`.
+- `recheck` reads only raw records and prices, imports nothing from `grading`, `follow`, `skill_test` or `book`, and is written from the spec by someone who has not read them. It recomputes forecast grades, idea results and the account value.
+- In a real run `acceptance` also checks that the ledger's own time for each forecast is before 08:00 New York and within 60 seconds of the stored time.
+
+- [ ] **Step 1: Failing tests**
+
+```python
+def test_a_correct_run_has_no_differences(): ...             # records from Task 12's twelve-day run
+def test_a_changed_grade_is_found(): ...                     # also a changed idea result and a changed fill
+def test_ten_days_with_one_touched_pass_and_with_two_fail(): ...
+def test_a_planted_lesson_phrase_in_any_packet_fails(): ...
+def test_a_forecast_stored_after_eight_fails(): ...
+def test_recheck_does_not_borrow_the_code_it_checks(): ...   # ast scan of imports
+```
+
+- [ ] Steps 2 to 5 as above; commit "Learning loop: separate check and ten-day test".
+
+## Task 15: Running it
+
+**Files:** Create `loop/cli.py`, `docs/LEARNING-LOOP.md`. Modify `src/catalyst_lab/cli.py` (a `loop` branch like `history-test`), `src/catalyst_lab/cloud_entry.py` (component `loop`), `.railway/railway.ts` (service `loop`, and a switch that deploys only the database, the loop and the backups while the old engine stays parked), `README.md` (a short pointer). Test: `tests/test_loop_cli.py`, plus the existing cloud tests.
+
+**Interfaces:**
+- Produces: `catalyst-lab loop serve | tick | status | acceptance | recheck | rehearse`. `serve` holds `store.alone()`, starts the hourly thread and the morning thread, each guarded so one failure is recorded and retried, and serves the page. `tick` counts as touched by a person. `rehearse --days N` runs the whole loop in memory with real past prices and made-up AI answers, prints what happened and labels everything as a rehearsal.
+- A ledger started by a rehearsal can never be used by `serve`, and the scripted stand-in can never be used outside a rehearsal.
+
+- [ ] **Step 1: Failing tests**
+
+```python
+def test_serve_refuses_to_start_twice(): ...
+def test_serve_refuses_any_broker_key_in_its_environment(): ...
+def test_a_crash_in_the_morning_thread_does_not_stop_the_hours(): ...
+def test_made_up_answers_cannot_enter_a_real_ledger(): ...
+def test_no_command_can_answer_a_request(): ...
+```
+
+- [ ] **Step 2:** Run, expect failure. **Step 3:** Implement. **Step 4:** Run the whole suite (`./run pytest -q`) and compare with the starting point: 8 failures and 11 errors existed before this work; add none.
+- [ ] **Step 5:** Run `./run catalyst-lab loop rehearse --days 12`, then `serve` against a local database without an AI key, sign in, and confirm that the steady part trades and the missed AI steps are red.
+- [ ] **Step 6:** Commit "Learning loop: run it", push, update the pull request.
+
+## After the build
+
+1. Whole-branch review by a fresh reviewer against the spec, then fix what it finds.
+2. The owner enters the Anthropic key in the secure form and chooses where it runs. One real morning is run and its cost checked against the estimate in §10.
+3. The ten-day test (§10 step 1) starts. It cannot be shortened: it needs ten new mornings.
