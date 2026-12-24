@@ -229,9 +229,21 @@ def test_a_release_day_starts_at_midnight_in_new_york():
     eve = sheet_with(calendar={"next_14_days": release})
     assert blocked(idea(), inputs(eve, now=evening)) == []
     assert blocked(idea(), inputs(eve, now=evening + HOUR)) == ["calendar"]
-    day_itself = sheet_with(calendar={"event_today": True})
-    assert blocked(idea(), inputs(day_itself, now=evening)) == ["calendar"]
-    assert blocked(idea(), inputs(day_itself, now=evening + HOUR)) == []
+
+
+@pytest.mark.parametrize("calendar", [
+    {"event_today": True},
+    {"next_14_days": [{"date": "2026-12-28", "kind": "CPI", "label": "Consumer prices"}]}])
+def test_an_idea_from_a_release_day_stays_blocked_until_its_approval_ends(calendar):
+    """It was written before the news. After midnight it is still the same idea."""
+    sheet = sheet_with(calendar=calendar)
+    midnight = datetime(2026, 12, 29, 5, 0, tzinfo=UTC)
+    for hour in range(-15, 7):  # From 09:00 in New York to 06:00 the next morning.
+        assert blocked(idea(), inputs(sheet, now=midnight + hour * HOUR)) == ["calendar"]
+    gates = {hour: {gate.name: gate.reason for gate in check_gates(
+        idea(), inputs(sheet, now=midnight + hour * HOUR))} for hour in (-1, 0)}
+    assert gates[-1]["calendar"].startswith("Today is an inflation release")
+    assert gates[0]["calendar"].startswith("The idea was written on the day of an inflation")
 
 
 def test_bitcoin_and_ether_are_followed_only():
@@ -368,10 +380,21 @@ def test_the_buying_window_follows_the_clock_change():
     assert follow(idea(), decided, flat(seven - HOUR, 5), RATE, seven).status == "OPEN"
 
 
-def test_an_idea_already_proven_wrong_is_not_bought():
-    hours = [bar(NINE, 92), bar(NINE + HOUR, 90), bar(NINE + 2 * HOUR, 95)]
-    got = follow(idea(), DECIDED, hours, RATE, NINE + 3 * HOUR)
-    assert (got.bought_at, got.bought_price) == (NINE + 2 * HOUR, D(95))
+def test_an_hour_at_or_below_the_exit_ends_the_idea_even_if_the_price_comes_back():
+    hours = [bar(NINE, 103), bar(NINE + HOUR, 92), bar(NINE + 2 * HOUR, 95)]
+    before = NINE + 59 * timedelta(minutes=1)
+    assert follow(idea(), DECIDED, hours, RATE, before) == Followed("NOT_YET")
+    for now in (NINE + HOUR, NINE + 2 * HOUR, MUCH_LATER):  # At once, and for good.
+        assert follow(idea(), DECIDED, hours, RATE, now) == Followed("NEVER_BOUGHT")
+    above = [bar(NINE, "92.01")]
+    assert follow(idea(), DECIDED, above, RATE, NINE).status == "OPEN"
+
+
+def test_only_the_open_of_an_hour_after_the_decision_can_end_an_idea_before_it_is_bought():
+    # 09:00 began before the decision. At 10:00 only the low is below the exit.
+    hours = [bar(NINE, 90), bar(NINE + HOUR, 103, low=80), bar(NINE + 2 * HOUR, 95)]
+    got = follow(idea(), NINE, hours, RATE, NINE + 2 * HOUR)
+    assert (got.status, got.bought_at, got.bought_price) == ("OPEN", NINE + 2 * HOUR, D(95))
 
 
 def test_the_exit_comes_first_in_the_same_hour():

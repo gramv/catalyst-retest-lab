@@ -21,6 +21,8 @@ PROMPTS = {"scanner": "SCANNER_V1", "judge_lead": "JUDGE_V1", "judge_second": "J
            "writer": "WRITER_V1"}
 ANSWER_TOKENS = 48_000  # The most one answer may use. Thinking counts too.
 MAX_SEARCHES = 10  # For each reply the provider sends.
+CALL_MINUTES = 30  # Then a call is given up, with all its turns.
+NEWS_MINUTES = 15  # The forecasts wait for the news.
 # Input tokens set aside before a call. A web answer reads its pages: the trial memo of December
 # 2026 read about this much.
 INPUT_ALLOWANCE = {False: 30_000, True: 550_000}
@@ -44,6 +46,7 @@ class SeatRequest:
     max_tokens: int
     other_model_ok: bool  # May the provider let another of its models answer?
     prompt_version: str
+    minutes: int = CALL_MINUTES
 
     def __post_init__(self):
         _check_schema(self.schema)

@@ -8,8 +8,9 @@ from collections import Counter
 from contextlib import contextmanager
 from datetime import UTC, date, datetime, time, timedelta
 from decimal import Decimal as D
-from functools import partial
+from functools import cache, partial
 from pathlib import Path
+from types import SimpleNamespace
 
 import httpx
 import pytest
@@ -17,6 +18,7 @@ import pytest
 from catalyst_lab import localdb
 from catalyst_lab.authorization import RiskRepository
 from catalyst_lab.loop import engine
+from catalyst_lab.loop import store as records
 from catalyst_lab.loop.days import NEW_YORK, hour_floor, loop_day, reference_time, run_time
 from catalyst_lab.loop.desk import Desk, every_version
 from catalyst_lab.loop.engine import Loop, MorningFailed, steps
@@ -98,6 +100,17 @@ class Walk(FakeMarket):
         return DAYS_MADE[coin, day, drift]
 
 
+@cache
+def _calm_days(first, last, begins):
+    """The days of ``Calm`` before the test begins. They are the same for every coin."""
+    bars = []
+    for n in range((last - first).days + 1):
+        back = (begins - first).days - n
+        price = D(100) - D("0.05") * back - D("0.2") * (back % 2)
+        bars.append(DayBar(first + n * DAY, price, price, price, D(2_000_000)))
+    return bars
+
+
 class Calm(FakeMarket):
     """Every coin rose a little each day until the test begins, so every reading is 100%. From
     then on it costs 100 dollars, except where a test says otherwise. Each side costs 0.3%."""
@@ -105,28 +118,38 @@ class Calm(FakeMarket):
     def __init__(self, clock):
         super().__init__(clock, volume=dict.fromkeys(COINS, 200_000_000))
         self.begins = hour_floor(clock.now()).replace(hour=0)
-        self.levels = []
+        self.levels = {}
 
     def level(self, coin, at, price):
         """From ``at`` on, every candle of ``coin`` is flat at ``price``."""
-        self.levels.append((coin, hour_floor(at), D(str(price))))
+        self.levels.setdefault(coin, []).append((hour_floor(at), D(str(price))))
+        self.days_made.clear()
+
+    def delist(self, *coins):
+        """From now on Coinbase knows nothing of these coins, not even their past."""
+        self.coins = [coin for coin in self.coins if coin not in coins]
         self.days_made.clear()
 
     def _bar(self, coin, at):
-        if (coin, at) in self.dropped:
+        if (coin, at) in self.dropped or coin not in self.coins:
             return None
         if (coin, at) in self.replaced:
             return self.replaced[coin, at]
-        price = next((price for c, since, price in reversed(self.levels)
-                      if c == coin and at >= since), D(100))
+        price = D(100)
+        for since, level in self.levels.get(coin, ()):
+            if at >= since:
+                price = level
         return HourBar(at, price, price, price, price)
 
-    def _day(self, coin, day, start):
-        if start >= self.begins:
-            return super()._day(coin, day, start)
-        back = (self.begins - start).days
-        price = D(100) - D("0.05") * back - D("0.2") * (back % 2)
-        return DayBar(day, price, price, price, D(2_000_000))
+    def daily(self, coin, last_day, count):
+        """The days before the test are taken together: these tests read very many of them."""
+        self._check()
+        begins, first = self.begins.date(), last_day - (count - 1) * DAY
+        if coin not in self.coins or first >= begins:
+            return super().daily(coin, last_day, count)
+        past = _calm_days(first, min(last_day, begins - DAY), begins)
+        since = (last_day - begins).days + 1
+        return past + (super().daily(coin, last_day, since) if since > 0 else [])
 
 
 def says(answer, chance=0.6, **changes):
@@ -288,6 +311,22 @@ def no_downloads(monkeypatch):
     monkeypatch.setattr(engine, "fetch_schedules", lambda client, coins: client(coins))
 
 
+@pytest.fixture(autouse=True)
+def records_opened_once(monkeypatch):
+    """These tests read the same records many thousand times, so a text is taken apart only once.
+    That is safe as long as nobody changes a record after reading it, which is checked here."""
+    opened = {}
+
+    def loads(text):
+        if text not in opened:
+            opened[text] = json.loads(text)
+        return opened[text]
+
+    monkeypatch.setattr(records, "json", SimpleNamespace(loads=loads, dumps=json.dumps))
+    yield
+    assert all(json.loads(text) == record for text, record in opened.items())
+
+
 @pytest.fixture
 def scene():
     return Scene()
@@ -437,6 +476,24 @@ def test_a_clock_set_back_during_the_sheet_does_not_lose_the_day(scene, monkeypa
     assert scene.now == ny(TUESDAY, 6, 55) and scene.get("missed:facts", TUESDAY) is None
     monkeypatch.setattr(engine, "build_facts", build)
     assert scene.tick(ny(TUESDAY, 7, 5))[:2] == ["facts", "value"]
+
+
+def test_started_before_seven_the_loop_waits_for_its_first_day():
+    """Sunday's loop day is still running then, and it is none of the loop's days."""
+    scene = Scene(ny(MONDAY, 5, 30))
+    scene.until(ny(MONDAY, 6, 59))
+    assert scene.today == MONDAY - DAY and scene.states() == {}
+    assert scene.tick(ny(MONDAY, 7, 0)) == [] and scene.states()["facts"] == "later"
+    assert {kind for kind, _ in contents(scene.store).values()} == {"LOOP_START", "LOOP_HOUR"}
+    scene.until(ny(MONDAY, 9))
+    (done,) = scene.store.all("LOOP_DONE")
+    assert (done["day"], done["missed"], done["complete"]) == (str(MONDAY), [], True)
+    assert scene.get("memo")["reasons"] == ["It is Monday, the day of the weekly memo."]
+
+
+def test_a_person_who_starts_a_pass_before_the_first_day_touches_no_day():
+    scene = Scene(ny(MONDAY, 6, 30))
+    assert scene.tick(by="person") == [] and scene.store.all("LOOP_TOUCHED") == []
 
 
 def test_a_clock_set_back_to_before_the_first_day_starts_no_day():
@@ -684,6 +741,42 @@ def test_closing_a_day_waits_for_coinbase_so_that_no_price_is_ever_missed(scene)
     assert scene.get("missed:prices", MONDAY) is None
 
 
+def test_the_loop_goes_on_without_a_coin_that_coinbase_no_longer_lists(scene):
+    scene.tested().script.ideas[str(MONDAY)] = [{}, {"coin": "ADA", "entry_max": "98"}]
+    scene.until(ny(MONDAY, 10, 30))
+    scene.market.delist("ADA", "YFI")
+    scene.until(ny(WEDNESDAY, 10))
+    assert [done["missed"] for done in scene.store.all("LOOP_DONE")] == [[], [], []]
+    assert scene.get("facts")["coins"]["YFI"]["price"] is None
+    assert set(scene.get("forecast:plain-1")["forecasts"]) == set(COINS)
+    prices = scene.get("prices")["prices"]
+    assert {coin for coin, price in prices.items() if price is None} == {"ADA", "YFI"}
+    grade = scene.get("grade:1:plain-1", TUESDAY)
+    assert grade["graded"] == 31 and grade["coins"]["YFI"] == {"move": None, "right": None}
+    assert scene.get("value")["value"] and [fill.coin for fill in scene.fills()] == ["SOL"]
+    (told,) = scene.problems()
+    assert told.startswith("ADA was approved and was not bought.")
+    assert told.endswith("There is no price for this hour.")
+
+
+def test_the_result_of_an_idea_is_unknown_once_its_coin_has_lost_its_past(scene):
+    """One idea is held and the other still waits for its price when Coinbase drops both coins."""
+    scene.tested().script.ideas[str(MONDAY)] = [{}, {"coin": "ADA", "entry_max": "98"}]
+    scene.until(ny(MONDAY, 10, 30))
+    scene.market.delist("SOL", "ADA")
+    scene.until(ny(TUESDAY, 9, 30))
+    assert scene.store.all("LOOP_FOLLOWED") == []  # It could be a fault that passes.
+    scene.until(ny(WEDNESDAY, 10))
+    got = {record["coin"]: record for record in scene.store.all("LOOP_FOLLOWED")}
+    assert {coin: (record["status"], record["bought_at"], record["result"])
+            for coin, record in got.items()} == dict.fromkeys(("SOL", "ADA"),
+                                                              ("UNKNOWN", None, None))
+    assert scene.get("recheck")["differences"] == [] and scene.get("done", TUESDAY)["complete"]
+    assert scene.fills(side="sell") == []
+    assert "There was no price for SOL in the last 24 hours, so the account cannot be valued." in \
+        scene.store.last("LOOP_HOUR")["problems"]
+
+
 def test_a_day_is_touched_when_a_person_started_a_pass_on_it(scene):
     scene.until(ny(MONDAY, 7, 30))
     scene.tick(ny(MONDAY, 7, 31), by="person")
@@ -788,7 +881,11 @@ def test_the_best_idea_goes_first_when_places_are_short():
     assert scene.get("memo")["reasons"] == [
         "An inflation release or a Federal Reserve decision came out yesterday."]
     assert [fill.coin for fill in scene.fills()] == ["LTC", "SOL", "UNI"]
-    assert any("ADA was approved and is not bought" in text for text in scene.problems())
+    assert scene.store.last("LOOP_HOUR")["waiting"] == {
+        f"{WEDNESDAY}-ADA": "3 ideas are already open."}
+    shown = page_data(scene.store, scene.now, scene.versions)["ideas"]
+    assert [idea["approval"] for idea in shown[:3]] == [
+        {"until": ny(WEDNESDAY + DAY, 7, 0), "why": "3 ideas are already open."}, None, None]
     news, memo = (request for request in scene.script.asked
                   if request.call in (f"{WEDNESDAY}:news", f"{WEDNESDAY}:memo"))
     assert engine_data(news)["open_ideas"][0]["coin"] == "LTC"
@@ -812,6 +909,25 @@ def test_a_decision_names_everything_that_stands_in_the_way():
     add_pause(scene.store, "type:strength", "Its ideas lost.", scene.now)
     scene.until(ny(WEDNESDAY, 8, 30))
     assert closed(scene, f"{WEDNESDAY}-SOL") == {"room", "not_paused"}
+
+
+def test_the_memo_comes_after_the_steady_part(scene):
+    """The memo can take minutes, and the steady part must not wait for it."""
+    scene.until(ny(MONDAY, 7, 40))
+    assert scene.tick(ny(MONDAY, 8, 4)) == []
+    assert scene.reason("memo") == "It starts at 08:05."
+    assert scene.tick(ny(MONDAY, 8, 5)) == ["steady", "memo"]
+
+
+def test_a_late_memo_also_waits_for_the_steady_part_but_not_for_coinbase(scene):
+    scene.until(ny(MONDAY, 7, 40))
+    assert scene.tick(ny(MONDAY, 9, 2)) == []
+    assert scene.states()["steady"] == scene.states()["memo"] == "later"
+    assert scene.reason("memo") == "It waits for the steady part."
+    scene.market.down = True  # The steady part has its turn, and tries again later.
+    assert scene.tick(ny(MONDAY, 9, 5)) == ["memo"]
+    scene.market.down = False
+    assert scene.tick(ny(MONDAY, 9, 6))[0] == "steady"
 
 
 def test_the_official_scanner_writes_the_memo(scene):
@@ -886,7 +1002,8 @@ def test_a_2_percent_day_stops_buying_and_3_percent_closes_ideas_but_not_steady(
     scene.until(ny(MONDAY, 11))
     assert scene.get("limit:2") and scene.get("limit:3") is None
     assert [fill.coin for fill in scene.fills()] == ["SOL"]
-    assert "ADA was approved and is not bought" in " ".join(scene.problems())
+    waiting = scene.store.last("LOOP_HOUR")["waiting"]
+    assert "Nothing new is bought" in waiting[f"{MONDAY}-ADA"]
     scene.until(ny(MONDAY, 12))
     assert scene.get("limit:3") and [fill.coin for fill in scene.fills(side="sell")] == ["SOL"]
     assert scene.fills("steady", "sell") == []
@@ -909,8 +1026,9 @@ def test_limits_stay_on_until_a_morning_succeeds(monkeypatch):
     gates = {gate["name"]: gate["ok"] for gate in scene.idea("decision", f"{TUESDAY}-SOL")["gates"]}
     assert gates["day_limit"] is False and scene.fills() == []
     monkeypatch.setattr(engine, "account", account)
-    scene.until(ny(TUESDAY, 11))
-    assert scene.get("value") and [fill.coin for fill in scene.fills()] == ["ADA"]
+    scene.until(ny(TUESDAY, 11))  # The approval of the first idea has lasted until now.
+    assert scene.get("value") and [(fill.coin, fill.at) for fill in scene.fills()] == [
+        ("SOL", ny(TUESDAY, 10, 0)), ("ADA", ny(TUESDAY, 11, 0))]
 
 
 def test_an_exit_during_a_three_hour_outage_fills_at_the_first_price_after(scene):
@@ -1034,10 +1152,10 @@ def test_a_missed_memo_is_not_carried_over_twice(scene):
 
 
 @pytest.mark.parametrize(("start", "carried"), [
-    (ny(SUNDAY, 6, 0), True), (ny(MONDAY + 8 * DAY, 6, 59), True),
-    (ny(MONDAY + 8 * DAY, 7, 0), False)])
+    (ny(SUNDAY, 6, 0), True), (ny(MONDAY + 7 * DAY, 23, 0), True),
+    (ny(MONDAY + 8 * DAY, 6, 59), False), (ny(MONDAY + 8 * DAY, 7, 0), False)])
 def test_of_a_day_without_a_sheet_only_the_weekday_is_known(start, carried):
-    """The third one starts on the Tuesday: there was no Monday to miss."""
+    """The last two start on the Tuesday: there was no Monday to miss."""
     scene = Scene(start)
     scene.clock.set(ny(MONDAY + 8 * DAY, 7, 0))
     scene.until(ny(MONDAY + 8 * DAY, 9))
@@ -1197,6 +1315,31 @@ def test_a_day_is_not_complete_when_the_second_calculation_differs(scene, monkey
     scene.until(ny(MONDAY, 9, 10))
     done = scene.get("done")
     assert done["missed"] == [] and not done["complete"]
+
+
+def test_a_difference_is_told_once_and_spoils_one_day(monkeypatch):
+    """The separate check looks back over ten days, so it finds the same one again and again."""
+    scene, found = Scene(seats=()), {}
+    monkeypatch.setattr(engine, "recheck", lambda store, market, day: found[day])
+    for n in range(12):
+        day = MONDAY + n * DAY
+        found[day] = ["An old one.", *(["A new one."] if n == 3 else [])]
+        scene.clock.set(ny(day, 7, 0))
+        scene.tick(ny(day, 7))
+        scene.tick(ny(day, 9))
+    told = {record["_key"]: record["differences"] for record in scene.store.all("LOOP_RECHECK")}
+    assert {key: texts for key, texts in told.items() if texts} == {
+        f"loop:{MONDAY}:recheck": ["An old one."],
+        f"loop:{THURSDAY}:recheck": ["A new one."],
+        # Ten days say nothing of it. If it is still there, it is time to tell it again.
+        f"loop:{MONDAY + 11 * DAY}:recheck": ["An old one."]}
+
+
+def test_only_a_difference_that_is_told_makes_a_day_incomplete(monkeypatch):
+    scene = Scene(ny(WEDNESDAY, 7, 0), seats=("scanner",))  # Nothing is missed on these days.
+    monkeypatch.setattr(engine, "recheck", lambda *args: ["The account of Monday differs."])
+    scene.until(ny(THURSDAY, 9))
+    assert [done["complete"] for done in scene.store.all("LOOP_DONE")] == [False, True]
 
 
 def test_a_day_is_not_closed_before_the_one_before_it(scene, monkeypatch):

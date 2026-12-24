@@ -6,8 +6,11 @@ one misreading cannot hide in both. ``acceptance`` says what the records of ten 
 
 A candle that was there then and is gone now is not a difference. Stored 08:00 prices are compared
 with the market where both have one, and every grade is made from the stored ones. A coin that
-trades rarely often has no price yet when an hour is checked, and gets one later in that hour. The
-record of the hour says when a sale had to wait for it.
+trades rarely often has no price yet when an hour is checked, and gets one later in that hour. A
+finished candle can come late as well. The record of the hour lists the coins of both kinds.
+
+The loop tells a difference on one day only, and knows it by its words. So a difference is always
+worded the same, and belongs to the one moment at which something went wrong.
 """
 
 import re
@@ -22,6 +25,7 @@ from catalyst_lab.loop.days import (
     HOUR,
     NEW_YORK,
     due_hours,
+    first_day,
     hour_floor,
     loop_day,
     reference_time,
@@ -51,6 +55,7 @@ from catalyst_lab.loop.rules import (
 
 DAY = timedelta(days=1)
 PARTS = ("steady", "ideas")
+JUDGES = ("judge_lead", "judge_second")
 # How far two right answers may lie apart.
 ROUNDING = 1e-6  # For shares, scores and results.
 CENT = D("0.01")
@@ -186,17 +191,10 @@ class _Prices:
             self._alone[coin, hour] = self._market.hour_open(coin, hour)
         return self._alone[coin, hour]
 
-    def last_close(self, coin, hour):
-        """The latest one of the 24 hours before ``hour``."""
+    def day_before(self, coin, hour):
+        """The candles of the 24 hours before ``hour``, the latest one first."""
         bars = self._bars(coin)
-        return next((bars[at].close for n in range(1, DAY // HOUR + 1)
-                     if (at := hour - n * HOUR) in bars), None)
-
-    def valued(self, coin, hour):
-        """What a holding may have been counted at, never a trade: the price of the hour, or the
-        last close if the coin had not traded yet in that hour."""
-        found = dict.fromkeys((self.open(coin, hour), self.last_close(coin, hour)))
-        return [price for price in found if price is not None] or [None]
+        return [bars[at] for n in range(1, DAY // HOUR + 1) if (at := hour - n * HOUR) in bars]
 
 
 # --- The second calculation -----------------------------------------------------------------------
@@ -210,7 +208,7 @@ def recheck(store, market, day: date) -> list[str]:
         return []
     second = _Second(store, market, day)
     return [*second.grades(), *second.ideas(), *second.trades(), *second.sales(),
-            *second.steady(), *second.mornings(), *second.hours()]
+            *second.steady(), *second.prices_counted(), *second.accounts()]
 
 
 class _Second:
@@ -227,10 +225,14 @@ class _Second:
         self.made = [_Trade.read(record) for record in self.records["LOOP_FILL"]]
         self.written = {idea["idea_id"]: (_key_day(record), idea)
                         for record in self.records["LOOP_MEMO"] for idea in record["ideas"]}
-        self.decided = {record["idea_id"]: record["_at"]
-                        for record in self.records["LOOP_DECISION"]}
-        self.ran = {_time(record["hour"]): record["problems"]
-                    for record in self.records["LOOP_HOUR"]}
+        self.decided = {record["idea_id"]: record for record in self.records["LOOP_DECISION"]}
+        self.ran = {_time(record["hour"]) for record in self.records["LOOP_HOUR"]}
+        # As coin and hour: no price yet when that hour was checked, and no finished candle of
+        # that hour yet when the next one was.
+        self.no_price = {(coin, _time(record["hour"])) for record in self.records["LOOP_HOUR"]
+                         for coin in record["no_price"]}
+        self.came_late = {(coin, _time(record["hour"]) - HOUR)
+                          for record in self.records["LOOP_HOUR"] for coin in record["no_candle"]}
 
     def _recent(self, kind):
         return [record for record in self.records[kind] if self._is_recent(record["_at"])]
@@ -244,7 +246,8 @@ class _Second:
         said = {(_key_day(record), record["arm"]): record["forecasts"]
                 for record in self.records["LOOP_FORECAST"]}
         stored = {_key_day(record): record["prices"] for record in self.records["LOOP_PRICES"]}
-        checked = set()
+        for record in self._recent("LOOP_PRICES"):
+            yield from self._stored_prices(_key_day(record), record["prices"])
         for record in self._recent("LOOP_GRADE"):
             day, ahead, arm = date.fromisoformat(record["day"]), record["horizon"], record["arm"]
             scanner = "with lessons" if arm.startswith("lessons") else "without lessons"
@@ -256,9 +259,6 @@ class _Second:
             if start is None or end is None:
                 yield f"{name} were graded, but the 08:00 prices were not stored."
                 continue
-            for price_day in sorted({day, day + ahead * DAY} - checked):
-                checked.add(price_day)
-                yield from self._stored_prices(price_day, stored[price_day])
             chances = {coin: row[f"p{ahead}"] for coin, row in said[day, arm].items()}
             differences = _unlike(record, _grade(chances, start, end))
             if differences:
@@ -281,11 +281,12 @@ class _Second:
                 yield (f"The idea {idea_id} has a result, but no complete written idea or no "
                        "decision.")
                 continue
+            first, expires = _approval(decided)
             theirs = Followed(record["status"], _time(record["bought_at"]),
                               _number(record["bought_price"]), _time(record["closed_at"]),
                               _number(record["closed_price"]), record["result"])
-            mine = self._follow(terms, decided)
-            if not self._agrees(terms, theirs, mine):
+            mine = self._follow(terms, first, expires)
+            if not self._agrees(terms, first, theirs, mine):
                 yield (f"{terms} ended differently. The record says: {_ending(theirs)}. The second "
                        f"calculation says: {_ending(mine)}.")
 
@@ -298,14 +299,13 @@ class _Second:
                                             ("entry_max", "exit_price", "target")),
                       draft["hold_days"] * DAY, idea["back_again"] is not None)
 
-    def _follow(self, terms, decided) -> Followed:
-        """Bought at the first hour that is cheap enough, before the next morning. Hours at or
-        below the exit are passed over, because the gates look at each hour alone."""
-        expires = run_time(loop_day(decided) + DAY)
-        bars = self.market.hours(terms.coin, hour_floor(decided) + HOUR, expires + terms.hold)
-        buy = next((bar for bar in bars if bar.start < expires
-                    and terms.exit_price < bar.open <= terms.entry_max), None)
-        if buy is None:
+    def _follow(self, terms, first, expires) -> Followed:
+        """Bought at the first hour that is cheap enough, before the next morning. If that first
+        one is at the exit or below it, the idea was wrong before anybody bought it."""
+        bars = self.market.hours(terms.coin, first, expires + terms.hold)
+        buy = next((bar for bar in bars
+                    if bar.start < expires and bar.open <= terms.entry_max), None)
+        if buy is None or buy.open <= terms.exit_price:
             return Followed("NEVER_BOUGHT")
         time_up = buy.start + terms.hold
         for bar in bars:
@@ -323,12 +323,17 @@ class _Second:
         result = (price * (1 - cost) - buy.open * (1 + cost)) / (buy.open - terms.exit_price)
         return Followed(status, buy.start, buy.open, hour, price, float(result))
 
-    def _agrees(self, terms, theirs, mine):
+    def _agrees(self, terms, first, theirs, mine):
         def gone(hour):
             return self.prices.open(terms.coin, hour) is None
 
+        if theirs == Followed("UNKNOWN"):  # Right for a coin whose whole past is gone.
+            return not self.market.hours(terms.coin, first, self.until)
         if (theirs.bought_at, theirs.bought_price) != (mine.bought_at, mine.bought_price):
-            return theirs.bought_at is not None and gone(theirs.bought_at)
+            if theirs.bought_at is None:  # Perhaps for a price at the exit that is gone now.
+                return any(gone(hour) and (terms.coin, hour) not in self.came_late
+                           for hour in due_hours(first - HOUR, mine.bought_at - HOUR))
+            return gone(theirs.bought_at)
         if (theirs.status, theirs.closed_at, theirs.closed_price) == (
                 mine.status, mine.closed_at, mine.closed_price):
             # An idea that was brought back never counts, so it may be stored without a result.
@@ -360,9 +365,20 @@ class _Second:
         return [_rate(sheet, trade.coin) for sheet in (before + same) or [None]]
 
     def _idea_buy(self, n, trade):
-        terms = self._terms(trade.idea_id)
+        terms, decided = self._terms(trade.idea_id), self.decided.get(trade.idea_id)
         if terms is None:
-            return  # ``sales`` tells it.
+            yield f"{trade} belongs to no complete written idea."
+            return
+        if decided is None or decided["result"] != "fund":
+            yield f"{trade} was not approved. Both judges have to say fund."
+            return
+        first, expires = _approval(decided)
+        if not first <= trade.hour < expires:
+            yield (f"{trade} came at the wrong time. The idea could be bought from {_when(first)} "
+                   f"until {_when(expires)}.")
+            return
+        if self._plan_was_over(terms, first, trade.hour):
+            yield f"{trade} came too late: the idea's own plan had ended before."
         if not terms.exit_price < trade.price <= terms.entry_max:
             yield (f"{trade} was made at {trade.price}. The idea allows a price above "
                    f"{terms.exit_price} and up to {terms.entry_max}.")
@@ -377,6 +393,14 @@ class _Second:
             yield (f"{trade} was for {_dollars(trade.dollars)} dollars. The size rule gives "
                    f"{_dollars(share * values[0])}.")
 
+    def _plan_was_over(self, terms, first, hour):
+        """Had the idea reached its exit or its target already, as the candles showed that were
+        there in time? The money may start later than the plan, but not after its end."""
+        bars = [bar for bar in self.market.hours(terms.coin, first, hour)
+                if bar.start < hour - HOUR or (terms.coin, bar.start) not in self.came_late]
+        cheap = next((bar.start for bar in bars if bar.open <= terms.entry_max), hour)
+        return any(bar.start >= cheap and _sold_in(bar, terms) for bar in bars)
+
     def _grown(self, at):
         """Had the owner said yes to larger ideas, for the scanner of that moment? A new version
         starts at the normal size."""
@@ -388,53 +412,58 @@ class _Second:
                    for answer in self.records["LOOP_ANSWER"])
 
     def sales(self):
-        """Every idea bought with money is sold when its written plan ends it, or earlier."""
+        """Every idea bought with money is sold when its written plan ends it, or earlier. All of
+        that plan counts from the purchase, which can come later than the one that is graded."""
         for n, buy in enumerate(self.made):
             if buy.part != "ideas" or buy.side != "buy":
                 continue
             sale = next((trade for trade in self.made[n:] if trade.side == "sell"
                          and trade.idea_id == buy.idea_id), None)
-            if sale and not self._is_recent(sale.seen):
-                continue
             terms = self._terms(buy.idea_id)
-            if terms is None:
-                yield f"{buy} belongs to no complete written idea."
+            if terms is None or sale and not self._is_recent(sale.seen):
                 continue
             hours = {hour for hour in self.ran
                      if hour > buy.hour and (not sale or hour < sale.hour)}
             hours = sorted(hours | {buy.hour} | ({sale.hour} if sale else set()))
             bars = {bar.start: bar for bar in
                     self.market.hours(buy.coin, buy.hour, hours[-1])}
-            hour, price = self._plan_ends(terms, hours, bars)
-            if hour and (sale is None or hour < sale.hour):
+            found = [*self._sale(terms, buy, sale, hours, bars)]
+            if found and sale:  # Nothing says when a late candle came. It may have been after that.
+                found = self._sale(terms, buy, sale, hours, {
+                    at: bar for at, bar in bars.items() if (buy.coin, at) not in self.came_late})
+            yield from found
+
+    def _sale(self, terms, buy, sale, hours, bars):
+        hour, price = self._plan_ends(terms, hours, bars)
+        if hour and (sale is None or hour < sale.hour):
+            if self._is_recent(hour):
                 yield (f"The trade in {buy.coin} that was bought at {_when(buy.hour)} should have "
                        f"been sold at {_when(hour)}, for {price} each.")
-            elif hour:
-                yield from _priced(sale, price)
-            elif sale and sale.hour - HOUR in bars:  # Without it, an exit cannot be ruled out.
-                yield from _priced(sale, self.prices.open(sale.coin, sale.hour))
+        elif hour:
+            yield from _priced(sale, price)
+        elif sale and (sale.hour - HOUR in bars
+                       or (sale.coin, sale.hour - HOUR) in self.came_late):
+            # Without that candle, and without that word, an exit cannot be ruled out.
+            yield from _priced(sale, self.prices.open(sale.coin, sale.hour))
 
     def _plan_ends(self, terms, hours, bars):
         """The first of the hours that ran, from the one it was bought in, at which the exit, the
         target or the holding time sells, and the price. An hour that follows a gap sells at its
-        own price. A sale at an hour without a price waits for the next one, whatever that hour
-        still brings."""
-        due = False
+        own price, and so does one that had to wait for a price or for a late candle, which is
+        taken to be there at the next check."""
+        late, due = [], False
         for before, hour in pairwise(hours):
-            sold = [found for start in due_hours(before - HOUR, hour - HOUR)
-                    if start in bars and (found := _sold_in(bars[start], terms))]
-            if sold and not due and hour - before == HOUR:
-                return hour, sold[0][1]
-            due = due or bool(sold) or hour >= hours[0] + terms.hold
+            starts = late + due_hours(before - HOUR, hour - HOUR)
+            late = [hour - HOUR] if (terms.coin, hour - HOUR) in self.came_late else []
+            found = [(start, sold[1]) for start in starts if start in bars and start not in late
+                     and (sold := _sold_in(bars[start], terms))]
+            if found and not due and found[0][0] == before == hour - HOUR:
+                return hour, found[0][1]
+            due = due or bool(found) or hour >= hours[0] + terms.hold
             price = self.prices.open(terms.coin, hour)
-            if due and price is not None and not self._had_no_price(terms.coin, hour):
+            if due and price is not None and (terms.coin, hour) not in self.no_price:
                 return hour, price
         return None, None
-
-    def _had_no_price(self, coin, hour):
-        """Does the record of that hour say so? The coin may have traded only later in the hour."""
-        return any("no price" in text and coin in re.findall(r"\w+", text)
-                   for text in self.ran.get(hour, ()))
 
     # --- The steady part
 
@@ -513,7 +542,18 @@ class _Second:
         likely one first."""
         coins = list(dict.fromkeys(coin for (_, coin), qty in held.items() if qty))
         return [dict(zip(coins, prices, strict=True)) for prices in
-                product(*(self.prices.valued(coin, hour) for coin in coins))]
+                product(*(self._counted_at(coin, hour) for coin in coins))]
+
+    def _counted_at(self, coin, hour):
+        """What a holding may have been counted at, never a trade: the price of the hour, or the
+        last close if the coin had not traded yet in that hour. A candle that came late may have
+        been missing."""
+        found = [self.prices.open(coin, hour)]
+        for bar in self.prices.day_before(coin, hour):
+            found.append(bar.close)
+            if (coin, bar.start) not in self.came_late:
+                break
+        return [price for price in dict.fromkeys(found) if price is not None] or [None]
 
     def _values(self, trades, hour):
         """What the account may have been worth. Empty when something held has no price."""
@@ -521,37 +561,47 @@ class _Second:
         values = [_worth(cash, held, prices, PARTS) for prices in self._price_sets(held, hour)]
         return [value for value in values if value is not None]
 
-    def mornings(self):
+    def prices_counted(self):
         for record in self._recent("LOOP_VALUE"):
-            hour, day = hour_floor(record["_at"]), _day(_key_day(record))
-            prices = {coin: _number(text) for coin, text in record["prices"].items()}
-            for coin, price in prices.items():
-                market = self.prices.open(coin, hour) if price is not None else None
-                if market is not None and price not in self.prices.valued(coin, hour):
-                    yield (f"The account on the morning of {day} counts {coin} at {price}. The "
-                           f"market says {market}.")
-            unlike = self._unlike_account(record, lambda held, prices=prices: [prices])
-            if unlike:
-                yield f"The account on the morning of {day} differs. {' '.join(unlike)}"
-
-    def hours(self):
-        """The account after every hourly check, which the loss limits go by. An hour that could
-        not value it says so itself, and one without a candle for something it held cannot be
-        checked. One wrong trade shows in every later hour, so only the first is told in full."""
-        wrong = []
-        for record in self._recent("LOOP_HOUR"):
             hour = hour_floor(record["_at"])
-            if record["value"] is None:
-                continue
-            unlike = self._unlike_account(record, lambda held, at=hour: self._price_sets(held, at))
+            for coin, price in _prices_of(record).items():
+                market = self.prices.open(coin, hour) if price is not None else None
+                if market is not None and price not in self._counted_at(coin, hour):
+                    yield (f"The account on the morning of {_day(_key_day(record))} counts {coin} "
+                           f"at {price}. The market says {market}.")
+
+    def accounts(self):
+        """The account at every look at it: each morning, and after each hourly check, which the
+        loss limits go by. One wrong trade shows in every later look, so only the first wrong one
+        in a row is told."""
+        looks = sorted(self.records["LOOP_VALUE"] + self.records["LOOP_HOUR"],
+                       key=lambda record: record["_at"])
+        recent = [record for record in looks if self._is_recent(record["_at"])]
+        earlier = map(self._look, reversed(looks[:len(looks) - len(recent)]))
+        before = next((found for found in earlier if found is not None), "")
+        for found in map(self._look, recent):
+            if found and not before:
+                yield found
+            before = before if found is None else found
+
+    def _look(self, record):
+        """What is wrong with the account in this record, in words. None when it cannot be
+        checked: an hour that could not value it says so itself, and one may have no candle now for
+        something it held."""
+        hour = hour_floor(record["_at"])
+        if record["_key"].endswith(":value"):
+            name = f"on the morning of {_day(_key_day(record))}"
+            unlike = self._unlike_account(record, lambda held: [_prices_of(record)])
+        elif record["value"] is None:
+            return None
+        else:
+            name = f"after the hourly check at {_when(hour)}"
+            unlike = self._unlike_account(record, lambda held: self._price_sets(held, hour))
             held = _account(self.start_cash, [t for t in self.made if t.hour <= hour])[1]
-            if unlike and all(self.prices.open(coin, hour) is not None
+            if unlike and any(self.prices.open(coin, hour) is None
                               for (_, coin), qty in held.items() if qty):
-                wrong.append((hour, " ".join(unlike)))
-        if wrong:
-            more = f" The same is true of {len(wrong) - 1} later checks." if wrong[1:] else ""
-            yield (f"The account after the hourly check at {_when(wrong[0][0])} differs. "
-                   f"{wrong[0][1]}{more}")
+                return None
+        return f"The account {name} differs. {' '.join(unlike)}" if unlike else ""
 
     def _unlike_account(self, record, price_sets):
         """Nothing says whether a trade of the same hour came before or after the look at the
@@ -588,6 +638,16 @@ def _is_steady_rule(did, wanted, value):
     slack, least = SIZE_SLACK * value, STEADY_MIN_TRADE * value
     return (abs(wanted) >= least - slack and _close(did, wanted, slack)
             or abs(wanted) <= least + slack and _close(did, 0, slack))
+
+
+def _approval(decided):
+    """From when and until when an idea can be bought: from the first full hour after its decision
+    until the next morning."""
+    return hour_floor(decided["_at"]) + HOUR, run_time(loop_day(decided["_at"]) + DAY)
+
+
+def _prices_of(record):
+    return {coin: _number(text) for coin, text in record["prices"].items()}
 
 
 def _grade(chances, start, end):
@@ -696,8 +756,8 @@ EVERY_DAY = ("facts", "value", "news", "steady", "prices", "recheck", "done")
 LINES = ("untouched", "nothing_lost", "no_lesson_seen", "forecasts", "same_grades")
 READ = ("LOOP_FACTS", "LOOP_VALUE", "LOOP_NEWS", "LOOP_FORECAST", "LOOP_STEADY", "LOOP_MEMO",
         "LOOP_PRICES", "LOOP_GRADE", "LOOP_RECHECK", "LOOP_DONE", "LOOP_MISSED", "LOOP_TOUCHED",
-        "LOOP_HOUR", "LOOP_DECISION", "LOOP_FOLLOWED", "LOOP_FILL", "LOOP_AI", "LOOP_LESSON",
-        "LOOP_PACKET", "LOOP_PRACTICE")
+        "LOOP_HOUR", "LOOP_VERDICT", "LOOP_DECISION", "LOOP_FOLLOWED", "LOOP_FILL", "LOOP_AI",
+        "LOOP_LESSON", "LOOP_PACKET", "LOOP_PRACTICE")
 
 
 def acceptance(store, now: datetime) -> dict:
@@ -710,7 +770,7 @@ def acceptance(store, now: datetime) -> dict:
     if start is None:
         return _too_early([], "The loop has not started yet.")
     proof = _Proof(store, now, start["rehearsal"])
-    first, today = loop_day(start["_at"]), loop_day(now)
+    first, today = first_day(start["_at"]), loop_day(now)
     count = (today - first).days + (f"loop:{today}:done" in proof.records)
     days = [first + n * DAY for n in range(count)]
     if count < CLEAN_DAYS:
@@ -830,8 +890,12 @@ class _Proof:
             for idea in memo["ideas"] if memo else []:
                 key = f"idea:{idea['idea_id']}"
                 name = f"The idea for {idea['draft'].get('coin')} of {_day(day)}"
-                if not self._get(f"{key}:decision"):
+                decided = self._get(f"{key}:decision")
+                if not decided:
                     yield f"{name} has no decision."
+                elif decided["result"] != "not_judged" and not all(
+                        self._get(f"{key}:judge:{seat}") for seat in JUDGES):
+                    yield f"{name} was decided on without the answers of both judges on record."
                 elif idea["judged"] and not self._get(f"{key}:packet"):
                     yield f"{name} was judged, but the judges' sheet was not kept."
                 elif not idea["problems"] and not self._get(f"{key}:followed"):
@@ -930,10 +994,13 @@ class _Proof:
 
     def same_grades(self, days):
         """The last forecasts are graded a week after the tenth day, so the check must reach that
-        far. Each check looks back over ten days, so a later one covers a day without one."""
+        far. Each check looks back over ten days, so a later one covers a day without one. It says
+        only what no check has said before: a difference from before these days is not told again,
+        and does not count against them."""
         last = days[-1] + max(HORIZONS) * DAY
         checks = {_key_day(record): record["differences"] for record in self.kinds["LOOP_RECHECK"]}
-        found = [day for day in checks if days[0] <= day <= last and checks[day]]
+        end = min((day for day in checks if day >= last), default=last)
+        found = [day for day in checks if days[0] <= day <= end and checks[day]]
         if found:
             return False, (f"The separate calculation found differences on {_few(map(_day, found))}"
                            f". The first one: {checks[found[0]][0]}")

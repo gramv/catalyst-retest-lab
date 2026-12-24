@@ -63,7 +63,7 @@ GOOD = message(text('{"n": 7}'), used=usage(1000, 100))
 
 class FakeStream:
     def __init__(self, result):
-        self.result = result
+        self.result, self.response = result, SimpleNamespace(stream=())
 
     def __enter__(self):
         if isinstance(self.result, Exception):
@@ -483,12 +483,37 @@ def events(reply):
 
 
 def streamed(parts):
-    body = "".join(f"event: {name}\ndata: {json.dumps({'type': name, **data})}\n\n"
-                   for name, data in parts)
-    return httpx2.Response(200, headers={"content-type": "text/event-stream"}, text=body)
+    return httpx2.Response(200, headers={"content-type": "text/event-stream"},
+                           text="".join(map(as_sent, parts)))
 
 
-def real_seat(*responses):
+def as_sent(part):
+    name, data = part
+    return f"event: {name}\ndata: {json.dumps({'type': name, **data})}\n\n"
+
+
+class SlowClock:
+    """Counts seconds, which pass only while an answer comes in."""
+
+    def __init__(self):
+        self.at = 0.0
+
+    def __call__(self):
+        return self.at
+
+    def answers(self, *parts):
+        """A streamed answer. Each part comes with the seconds that pass before it."""
+        def arrive():
+            for seconds, part in parts:
+                self.at += seconds
+                if part:
+                    yield as_sent(part).encode()
+
+        return httpx2.Response(200, headers={"content-type": "text/event-stream"},
+                               content=arrive())
+
+
+def real_seat(*responses, **more):
     """A seat on the real SDK. Its requests are kept, and nothing leaves the process."""
     waiting, sent = list(responses), []
 
@@ -501,7 +526,7 @@ def real_seat(*responses):
 
     client = anthropic.Anthropic(api_key=KEY, max_retries=0, http_client=httpx2.Client(
         transport=httpx2.MockTransport(answer)))
-    return ClaudeSeat(CONFIG, client), sent
+    return ClaudeSeat(CONFIG, client, **more), sent
 
 
 @pytest.mark.parametrize("other_model_ok", [False, True])
@@ -633,6 +658,63 @@ def test_an_answer_that_breaks_off_counts_at_its_reserve():
             seat.ask(ask_for())
         assert (caught.value.code, caught.value.again) == (code, True)
         assert caught.value.cost_usd == reserved_cost(ask_for(), PRICES)
+
+
+A_WORD = "content_block_delta", {"index": 0, "delta": {"type": "text_delta", "text": " "}}
+
+
+@pytest.mark.parametrize("part", [A_WORD, ("ping", {})])
+def test_an_answer_that_takes_too_long_is_given_up_in_the_middle(part):
+    """The SDK keeps the provider's signs of life to itself, and a hung call can go on sending
+    them for hours."""
+    clock = SlowClock()
+    seat, sent = real_seat(clock.answers(*((60, each) for each in list(events(GOOD))[:2]),
+                                         *[(60, part)] * 600), clock=clock)
+    with pytest.raises(SeatError) as caught:
+        seat.ask(ask_for(minutes=5))
+    error = caught.value
+    assert (error.code, error.again, clock.at, len(sent)) == ("TIMED_OUT", True, 300, 1)
+    assert error.cost_usd == reserved_cost(ask_for(), PRICES)
+    assert error.__cause__ is None and error.__context__ is None
+
+
+def test_an_answer_that_ends_in_time_is_kept():
+    clock = SlowClock()
+    seat, _ = real_seat(clock.answers(*((49, part) for part in events(GOOD))), clock=clock)
+    assert seat.ask(ask_for(minutes=5)).data == {"n": 7} and clock.at == 6 * 49
+
+
+def test_all_the_turns_of_a_call_share_its_time():
+    paused = message(text("Looking."), stop="pause_turn", used=usage(1000, 100))
+    clock = SlowClock()
+    seat, sent = real_seat(clock.answers(*((49, part) for part in events(paused))),
+                           clock.answers(*((49, part) for part in events(GOOD))), clock=clock)
+    with pytest.raises(SeatError) as caught:
+        seat.ask(ask_for(minutes=5, web=True))
+    assert (caught.value.code, clock.at, len(sent)) == ("TIMED_OUT", 7 * 49, 2)
+    # The first reply at its price, and the broken one at what was set aside.
+    assert caught.value.cost_usd == D("0.006") + reserved_cost(ask_for(web=True), PRICES)
+
+
+def test_no_turn_begins_after_the_time_is_over():
+    paused = message(text("Looking."), stop="pause_turn", used=usage(1000, 100))
+    clock = SlowClock()
+    seat, sent = real_seat(clock.answers(*((49, part) for part in events(paused)), (6, None)),
+                           streamed(events(GOOD)), clock=clock)
+    with pytest.raises(SeatError) as caught:
+        seat.ask(ask_for(minutes=5, web=True))
+    assert (caught.value.code, caught.value.again, len(sent)) == ("TIMED_OUT", True, 1)
+    assert caught.value.cost_usd == D("0.006")
+
+
+def test_a_call_has_half_an_hour_unless_it_says_otherwise():
+    assert ask_for().minutes == 30
+    for minutes in ({}, {"minutes": 15}):
+        clock = SlowClock()
+        seat, _ = real_seat(clock.answers(*[(60, ("ping", {}))] * 99), clock=clock)
+        with pytest.raises(SeatError, match="TIMED_OUT"):
+            seat.ask(ask_for(**minutes))
+        assert clock.at == 60 * minutes.get("minutes", 30)
 
 
 def test_a_mistake_in_our_own_code_is_named_without_its_text():

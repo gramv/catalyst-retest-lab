@@ -1,5 +1,6 @@
 """Coinbase daily and hourly prices, keyless. The price at an hour is the open of the one-hour
 candle that starts then; no candle means no price, which is not the same as Coinbase being down.
+A coin that Coinbase does not list, or no longer lists, simply has no candles.
 """
 
 import threading

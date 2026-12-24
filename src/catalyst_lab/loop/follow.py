@@ -23,8 +23,9 @@ def follow(idea: Idea, decided_at: datetime, hours: list[HourBar], cost_rate: De
     hour that is still running may be the last of them: only its open is used, so the caller may
     repeat the open as its high, low and close.
 
-    * It buys at the first open after ``decided_at`` that is worth paying, before the next
-      morning's 07:00 run. An open at or below the exit price is not bought.
+    * It buys at the first open after ``decided_at`` that is low enough, before the next morning's
+      07:00 run. If that open is at or below the exit price, the idea is proven wrong already and
+      is never bought, even if the price comes back.
     * From the hour it was bought, a finished candle that reaches the exit sells at the exit
       price, or at the candle's open if that is lower. One that only reaches the target sells at
       the target.
@@ -36,9 +37,11 @@ def follow(idea: Idea, decided_at: datetime, hours: list[HourBar], cost_rate: De
     next_run = run_time(loop_day(decided_at) + DAY)
     seen = [bar for bar in hours if bar.start <= now]
     entry = next((bar for bar in seen
-                  if decided_at < bar.start < next_run and buyable(idea, bar.open)), None)
+                  if decided_at < bar.start < next_run and bar.open <= idea.entry_max), None)
     if entry is None:
         return Followed("NEVER_BOUGHT" if now >= next_run else "NOT_YET")
+    if not buyable(idea, entry.open):
+        return Followed("NEVER_BOUGHT")
     time_up = entry.start + idea.hold_days * DAY
     too_late = time_up + SALE_WAIT_HOURS * HOUR
 

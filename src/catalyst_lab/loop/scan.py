@@ -27,6 +27,7 @@ from catalyst_lab.loop.rules import (
 from catalyst_lab.loop.seats import (
     ANSWER_TOKENS,
     MAX_SEARCHES,
+    NEWS_MINUTES,
     PROMPTS,
     SeatRequest,
     address,
@@ -247,7 +248,8 @@ def ask_news(day: date, facts: dict, desk: Desk, open_ideas: Sequence[dict] = ()
     prompt = "\n\n".join((*parts, data_block(data)))
     request = SeatRequest(
         call=f"{day}:news", seat="scanner", system=NEWS_SYSTEM, prompt=prompt, schema=NEWS_SCHEMA,
-        web=True, max_tokens=ANSWER_TOKENS, other_model_ok=True, prompt_version=PROMPTS["scanner"])
+        web=True, max_tokens=ANSWER_TOKENS, other_model_ok=True, prompt_version=PROMPTS["scanner"],
+        minutes=NEWS_MINUTES)
     reply, problems = ask_checked(desk, day, request, "forecast", lambda reply: [] if isinstance(
         reply.data.get("items"), list) else ["items must be a list"])
     if problems:

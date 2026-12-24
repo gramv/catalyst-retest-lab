@@ -11,7 +11,14 @@ import pytest
 import catalyst_lab.loop as loop_package
 from catalyst_lab import localdb
 from catalyst_lab.authorization import RiskRepository
-from catalyst_lab.loop.days import due_hours, hour_floor, loop_day, reference_time, run_time
+from catalyst_lab.loop.days import (
+    due_hours,
+    first_day,
+    hour_floor,
+    loop_day,
+    reference_time,
+    run_time,
+)
 from catalyst_lab.loop.rules import COINS, SPREADS
 from catalyst_lab.loop.settings import LoopSettings
 from catalyst_lab.loop.store import LoopStore, MemoryStore
@@ -54,6 +61,18 @@ def test_the_day_starts_at_seven_in_new_york_in_winter_and_summer():
     assert loop_day(datetime(2026, 12, 24, 12, 0, tzinfo=UTC)) == date(2026, 12, 24)
     assert loop_day(datetime(2027, 6, 1, 10, 59, tzinfo=UTC)) == date(2027, 5, 31)
     assert loop_day(datetime(2027, 6, 1, 11, 0, tzinfo=UTC)) == date(2027, 6, 1)
+
+
+def test_the_first_day_is_the_new_york_date_of_the_start():
+    """Before 07:00 the loop day of the date before is still running. It never becomes a day of
+    the loop."""
+    early, late = (datetime(2026, 12, 24, hour, minute, tzinfo=UTC)
+                   for hour, minute in ((11, 59), (12, 0)))
+    assert first_day(early) == first_day(late) == loop_day(late) == date(2026, 12, 24)
+    assert first_day(datetime(2026, 12, 25, 4, 59, tzinfo=UTC)) == date(2026, 12, 24)
+    assert first_day(datetime(2026, 12, 25, 5, 0, tzinfo=UTC)) == date(2026, 12, 25)
+    with pytest.raises(ValueError):
+        first_day(datetime(2026, 12, 24, 12, 0))
 
 
 def test_eight_oclock_follows_the_clock_change():

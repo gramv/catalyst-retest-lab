@@ -222,6 +222,34 @@ def test_the_real_reader_reads_whole_days_in_pages():
     assert bars[-1] == DayBar(TODAY - DAY, D(4), D(1), D("3.5"), D(9))
 
 
+def test_a_coin_that_coinbase_does_not_list_has_no_candles_and_the_sheet_goes_on():
+    """Coinbase answers 404 for it. Taken for an outage, that would stop every morning for ever."""
+    asked = []
+
+    def answer(request):
+        coin, params = request.url.path.split("/")[2].removesuffix("-USD"), request.url.params
+        asked.append(coin)
+        if coin == "YFI":
+            return httpx.Response(404, json={"message": "NotFound"})
+        step = int(params["granularity"])
+        first, last = (int(datetime.fromisoformat(params[name]).timestamp())
+                       for name in ("start", "end"))
+        return httpx.Response(200, json=[[at, 1, 4, 2, 3, 9]
+                                         for at in range(first, last + 1, step)])
+
+    market = CoinbaseMarket(CoinbaseCandleReader(transport=httpx.MockTransport(answer)),
+                            lambda: NOW, sleep=lambda seconds: None)
+    assert market.daily("YFI", TODAY - DAY, 7) == []
+    assert market.hours("YFI", NOW - DAY, NOW) == []
+    assert market.hour_open("YFI", NOW) is None and market.hour_open("YFI", NOW - DAY) is None
+    assert asked == ["YFI"] * 4  # It is an answer, so there is no other try.
+    made = sheet(market)
+    gone = made["coins"].pop("YFI")
+    assert gone["price"] is gone["close"] is gone["reading"] is None and gone["days_listed"] == 0
+    assert "price:YFI" in made["missing"]
+    assert all(coin["price"] == "2" and coin["close"] == "3" for coin in made["coins"].values())
+
+
 # --- Unlock schedules -------------------------------------------------------------------------
 
 FIRST = date(2024, 1, 18)
@@ -540,6 +568,26 @@ def test_a_failed_download_leaves_every_coin_unknown_and_due_again():
     book = UnlockBook.from_records([{**nothing, "_at": START}], load_handcheck(), START)
     assert {book.status(coin) for coin in SLUGS} == {"unknown"}
     assert book.due() == list(SLUGS)
+
+
+def test_a_dead_site_is_not_tried_again_for_every_coin():
+    """Each of its tries can take a minute, and the morning waits for the schedules."""
+    def answers(slug):
+        if slug == SLUGS[coins[2]]:
+            raise httpx.ConnectTimeout("silence")
+        return httpx.Response(200, json=schedule())
+
+    coins, slept = tuple(SLUGS), []
+    client, asked = answering(answers)
+    entries = fetch_schedules(client, sleep=slept.append)["coins"]
+    assert asked == [SLUGS[coins[0]], SLUGS[coins[1]], *[SLUGS[coins[2]]] * 3]
+    assert len(slept) == 3 + 2 and tuple(entries) == coins
+    assert [entries[coin]["error"] for coin in coins] == [
+        None, None, *["CONNECTION_ERROR"] * (len(coins) - 2)]
+    assert entries[coins[-1]] == {"slug": SLUGS[coins[-1]], "error": "CONNECTION_ERROR",
+                                  "unlocks": []}
+    book = UnlockBook.from_records([{"coins": entries, "_at": START}], {}, START)
+    assert book.due() == list(coins[2:])
 
 
 def test_only_the_coins_that_are_due_are_downloaded_again():

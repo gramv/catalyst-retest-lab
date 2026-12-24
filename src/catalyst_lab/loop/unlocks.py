@@ -43,6 +43,7 @@ CATEGORIES = frozenset(COUNTED + (
     "liquidity", "liquity", "migration", "noncirculating", "other", "publicSale", "staking"))
 RETRY_PAUSES = (2, 6)  # Seconds.
 REQUEST_PAUSE = 0.25
+NO_CONNECTION = "CONNECTION_ERROR"
 DAY = timedelta(days=1)
 _PATH = re.compile(r"/emissions/[a-z0-9-]+")
 
@@ -225,15 +226,17 @@ def schedule_client(transport=None) -> httpx.Client:
 
 def fetch_schedules(client: httpx.Client, coins=tuple(SLUGS), sleep=time.sleep) -> dict:
     """The large unlocks of these coins, small enough to store. A coin that could not be read has
-    a code under ``error``, and stays due."""
-    entries = {}
+    a code under ``error``, and stays due. Once the site cannot be reached for one coin, the
+    others are not tried: the morning waits for this."""
+    entries, unlocks, error = {}, [], None
     for coin in coins:
         slug = SLUGS[coin]
-        sleep(REQUEST_PAUSE)
-        try:
-            unlocks, error = parse_schedule(_read(client, slug, sleep)), None
-        except ScheduleError as failure:
-            unlocks, error = [], str(failure)
+        if error != NO_CONNECTION:
+            sleep(REQUEST_PAUSE)
+            try:
+                unlocks, error = parse_schedule(_read(client, slug, sleep)), None
+            except ScheduleError as failure:
+                unlocks, error = [], str(failure)
         entries[coin] = {"slug": slug, "error": error, "unlocks": [
             {"day": unlock.day.isoformat(), "share": round(unlock.share, 6)}
             for unlock in unlocks]}
@@ -246,13 +249,13 @@ def _read(client, slug, sleep):
             response = client.get(SOURCE + slug)
             code = f"HTTP_{response.status_code}"
         except httpx.HTTPError:
-            response, code = None, "CONNECTION_ERROR"
+            response, code = None, NO_CONNECTION
         if code == "HTTP_200":
             try:
                 return response.json()
             except ValueError:
                 raise ScheduleError("INVALID_JSON") from None
-        may_pass = code in ("CONNECTION_ERROR", "HTTP_429") or code.startswith("HTTP_5")
+        may_pass = code in (NO_CONNECTION, "HTTP_429") or code.startswith("HTTP_5")
         if pause is None or not may_pass:
             raise ScheduleError(code)
         sleep(pause)

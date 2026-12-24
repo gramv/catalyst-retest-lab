@@ -78,7 +78,7 @@ def check_gates(idea: Idea, inputs: GateInputs) -> list[Gate]:
         "worth_it": _worth_problem(idea, inputs, coin),
         "market": _market_problem(btc_reading),
         "unlock": _unlock_problem(idea, inputs.now, coin.get("unlock", {})),
-        "calendar": _calendar_problem(inputs),
+        "calendar": _calendar_problem(idea, inputs),
         "room": _room_problem(idea, inputs.open_coins),
         "not_paused": inputs.paused,
         "day_limit": "The account lost too much since the morning run. Nothing new is bought."
@@ -149,15 +149,21 @@ def _unlock_problem(idea, now, unlock):
     return None
 
 
-def _calendar_problem(inputs):
-    calendar, today = inputs.facts["calendar"], new_york_date(inputs.now).isoformat()
+def _calendar_problem(idea, inputs):
+    """An approval lasts past midnight in New York, and the sheet is then still the day before's.
+    So the date of the hour counts, and also the day on which the idea was written."""
+    calendar = inputs.facts["calendar"]
     if calendar["expired"]:
         return "The economic calendar has run out."
-    if today == inputs.facts["day"]:
-        release = calendar["event_today"]
-    else:  # After midnight in New York the sheet is still the day before's.
-        release = any(event["date"] == today for event in calendar["next_14_days"])
-    return "Today is an inflation release or a Federal Reserve decision." if release else None
+    releases = {event["date"] for event in calendar["next_14_days"]}
+    if calendar["event_today"]:
+        releases.add(inputs.facts["day"])
+    if new_york_date(inputs.now).isoformat() in releases:
+        return "Today is an inflation release or a Federal Reserve decision."
+    if idea.day.isoformat() in releases:
+        return ("The idea was written on the day of an inflation release or a Federal Reserve "
+                "decision, so it is not bought after that day either.")
+    return None
 
 
 def _room_problem(idea, open_coins):

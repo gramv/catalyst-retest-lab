@@ -6,6 +6,8 @@ never passed on, not even as the cause.
 """
 
 import json
+import time
+from collections.abc import Callable
 from decimal import Decimal
 
 import anthropic
@@ -62,14 +64,17 @@ UNANSWERED = (httpx2.ReadTimeout, httpx2.ReadError, httpx2.RemoteProtocolError)
 
 
 class ClaudeSeat:
-    def __init__(self, config: SeatConfig, client: anthropic.Anthropic):
-        self.config, self._client = config, client
+    """``clock`` counts seconds. It says when the time of a call is over."""
+
+    def __init__(self, config: SeatConfig, client: anthropic.Anthropic,
+                 clock: Callable[[], float] = time.monotonic):
+        self.config, self._client, self._clock = config, client, clock
 
     def ask(self, request: SeatRequest) -> SeatReply:
         settings = self._settings(request)
-        replies, paid = [], Decimal(0)
+        replies, paid, ends = [], Decimal(0), self._clock() + 60 * request.minutes
         for _ in range(MAX_TURNS):
-            reply, error = self._send(settings, request)
+            reply, error = self._send(settings, request, ends)
             if error is not None:
                 raise SeatError(error.code, error.again, paid + error.cost_usd)
             replies.append(reply)
@@ -78,6 +83,8 @@ class ClaudeSeat:
                 raise SeatError("OTHER_MODEL", False, paid)
             if reply.stop_reason != "pause_turn":
                 break
+            if self._clock() >= ends:
+                raise SeatError(*TIMED_OUT, paid)
             # The provider carries on from its own paused replies: all of them, in order, with no
             # new question. Their working files are in a container that has to be named again.
             settings["messages"].append(
@@ -108,7 +115,7 @@ class ClaudeSeat:
             settings |= {"betas": [FALLBACK_BETA], "fallbacks": "default"}
         return settings
 
-    def _send(self, settings, request):
+    def _send(self, settings, request, ends):
         """One reply, or the error that stopped it. The error is returned, not raised, because
         raised in here it would hold on to the SDK's exception."""
         begun = False
@@ -116,6 +123,8 @@ class ClaudeSeat:
         try:
             with api.messages.stream(**settings) as stream:
                 begun = True
+                stream.response.stream = _InTime(stream.response.stream,
+                                                 lambda: self._clock() >= ends)
                 reply = stream.get_final_message()
             if reply.stop_reason is not None:
                 return reply, None
@@ -134,6 +143,23 @@ class ClaudeSeat:
             # We only know our own model's prices. Twice as much is a careful guess for another.
             total += cost if model == self.config.model else 2 * cost
         return total + _searches(reply) * prices["search"]
+
+
+class _InTime(httpx2.SyncByteStream):
+    """What the provider sends, until the time is over. The SDK's own events are not enough for
+    that: it keeps the pings to itself, and a call that hangs can go on sending them for hours."""
+
+    def __init__(self, stream, is_over):
+        self._stream, self._is_over = stream, is_over
+
+    def __iter__(self):
+        for part in self._stream:
+            if self._is_over():
+                raise httpx2.ReadTimeout("The time for this call is over")
+            yield part
+
+    def close(self):
+        self._stream.close()
 
 
 def _named(problem) -> tuple[str, bool]:

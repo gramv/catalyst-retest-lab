@@ -442,6 +442,7 @@ def test_the_news_session_searches_and_may_be_answered_by_another_model():
     assert request.web is True and request.other_model_ok is True
     assert (request.call, request.seat) == ("2026-12-28:news", "scanner")
     assert (request.prompt_version, request.max_tokens) == (PROMPTS["scanner"], ANSWER_TOKENS)
+    assert request.minutes == 15  # The forecasts wait for it.
     [start] = [r for r in bench.store.all("LOOP_AI") if "reserved_usd" in r]
     assert start["priority"] == "forecast"
     ours = outside_the_data(request.prompt)

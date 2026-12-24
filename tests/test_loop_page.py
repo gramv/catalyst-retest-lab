@@ -74,11 +74,11 @@ class World:
                  steady="0", ideas="0", steady_gain="0", ideas_gain="0", prices=prices or {})
 
     def hour(self, day=TODAY, hour=9, value="100000", steady_gain="0", ideas_gain="0",
-             problems=()):
+             problems=(), waiting=None):
         moment = at(day, hour, 0)
         self.put("LOOP_HOUR", f"loop:hour:{moment.astimezone(UTC).isoformat()}", at(day, hour, 5),
-                 hour=moment, problems=list(problems), value=value, steady_gain=steady_gain,
-                 ideas_gain=ideas_gain)
+                 hour=moment, problems=list(problems), waiting=waiting or {}, no_price=[],
+                 no_candle=[], value=value, steady_gain=steady_gain, ideas_gain=ideas_gain)
 
     def fill(self, side, coin, qty, price, cost, when, part="ideas", idea_id=None, reason="-"):
         fill_id = f"{idea_id or part + ':' + coin + ':' + when.isoformat()}:{side}"
@@ -117,7 +117,8 @@ class World:
                  no_trade_reason=reason, ideas=[{"idea_id": f"{day}-{entry['draft']['coin']}",
                                                  **entry} for entry in ideas])
 
-    def judged(self, idea_id, lead="reject", second="reject", gates=(), result=None, **verdict):
+    def judged(self, idea_id, lead="reject", second="reject", gates=(), result=None,
+               when=None, steady_coin=False, **verdict):
         """Both answers and the decision. None: that judge did not answer."""
         answers = dict(zip(JUDGES, (lead, second), strict=True))
         for seat, said in answers.items():
@@ -131,9 +132,9 @@ class World:
         said = list(answers.values())
         result = result or next((r for r in ("reject", "wait") if r in said),
                                 "fund" if None not in said else "not_judged")
-        self.put("LOOP_DECISION", f"loop:idea:{idea_id}:decision", at(TODAY, 8, 55),
+        self.put("LOOP_DECISION", f"loop:idea:{idea_id}:decision", when or at(TODAY, 8, 55),
                  idea_id=idea_id, coin=idea_id.rsplit("-", 1)[1], kind="pressure", result=result,
-                 answers=answers, expected_gain=0.02, steady_coin=False,
+                 answers=answers, expected_gain=0.02, steady_coin=steady_coin,
                  gates=[{"name": name, "ok": ok, "reason": why} for name, ok, why in gates])
 
     def followed(self, idea_id, status="TIME_UP", result=0.5, when=NOW, **body):
@@ -708,6 +709,18 @@ def test_before_the_first_step_is_done_nothing_has_started(steps):
     assert "Not yet. The first morning run comes shortly after 07:00." in glance(seen)
 
 
+def test_started_before_seven_the_page_says_when_the_first_day_starts(steps):
+    steps.clear()  # The day before is none of the loop's days, so the engine has no steps for it.
+    world = World(started=TODAY)  # At 06:30.
+    seen = Browser(world.store, now=at(TODAY, 6, 45)).signed_in().open()
+    assert "Not yet. The first day starts at 07:00." in glance(seen) and not seen.red
+    assert "The first day starts at 07:00. Until then no step is due." in seen.text
+    assert "The day of Monday" not in seen.text and "missed" not in seen.text
+    steps[:] = [StepState("facts", "later", "It waits for the prices of this hour.")]
+    seen = Browser(world.store, now=at(TODAY, 7, 0)).signed_in().open()
+    assert "The first day starts" not in seen.text
+
+
 def test_a_rehearsal_is_labelled_on_every_page(steps):
     world = World(rehearsal=True)
     world.seats()
@@ -830,6 +843,7 @@ REASONS = {
     "calendar": ("calendar has run out",),
     "limit": ("lost 2%", "until the next morning run"),
     "limit 3": ("lost 3%", "sold"),
+    "no value": ("loss cannot be worked out", "nothing new is bought"),
     "no facts": ("no facts for today",),
     "no idea": ("Nothing is mispriced.",),
 }
@@ -854,6 +868,8 @@ def test_the_page_says_why_the_money_is_in_cash(case, world):
         del versions["judge_second"]
     if case == "judges in training":
         world.practice("judge_lead", 3)
+    if case == "no value":
+        world.hour(hour=10, value=None, ideas_gain=None)
     if case.startswith("limit"):
         level = 3 if case.endswith("3") else 2
         world.put("LOOP_LIMIT", f"loop:{TODAY}:limit:{level}", at(TODAY, 9, 5), level=level,
@@ -1001,17 +1017,105 @@ def test_a_rejected_idea_shows_both_answers_and_what_happened_next(world):
         assert words in text, words
 
 
-def test_an_approved_idea_that_was_not_bought_says_why(world):
-    for day in (TODAY - DAY, TODAY):
-        world.memo(day, idea("SOL"))
-        world.judged(f"{day}-SOL", "fund", "fund", gates=[("price", True, "Passed.")])
-    world.hour(TODAY - DAY, 10, problems=["There was not enough cash to buy SOL."])
-    world.hour(TODAY - DAY, 11, problems=["UNI has no price this hour."])
-    today, before = world.data()["ideas"]
-    assert today["notes"] == [] and before["notes"] == ["There was not enough cash to buy SOL."]
+def approved_idea(world, coin="SOL", **changes):
+    idea_id = f"{TODAY}-{coin}"
+    world.memo(TODAY, idea(coin))
+    world.judged(idea_id, "fund", "fund", **changes)
+    return idea_id
+
+
+def test_an_approved_idea_that_is_not_bought_yet_says_why_and_until_when(world):
+    """A check that was closed at the decision can open later, so it does not end the approval."""
+    idea_id = approved_idea(world, gates=[("day_limit", False, "The account lost too much.")])
+
+    def shown(hour, minute=15, day=TODAY):
+        now = at(day, hour, minute)
+        return world.data(now)["ideas"][0]["approval"], Browser(
+            world.store, now=now).signed_in().open().text
+
+    until = at(TODAY + DAY, 7, 0)
+    world.hour(TODAY, 8)  # From before the decision.
+    approval, text = shown(8, 58)
+    assert approval == {"until": until, "why": None}
+    assert ("Still being followed. It was approved and is not bought yet. Code tries every hour "
+            "until 13 January 2027 at 07:00.") in text
+    assert "It got no money" not in text and "Why it got no money" not in text
+    assert "What stood in the way when it was approved, on 12 January 2027:" in text
+    world.hour(TODAY, 9, waiting={idea_id: "It was approved after this hour began."})
+    world.hour(TODAY, 10, waiting={idea_id: "There is no price for this hour.",
+                                   f"{TODAY}-UNI": "3 ideas are already open."})
+    approval, text = shown(10)
+    assert approval == {"until": until, "why": "There is no price for this hour."}
+    assert ("It was approved and is not bought yet. The latest hourly check says: There is no "
+            "price for this hour. Code tries every hour until 13 January 2027 at 07:00.") in text
+    assert "already open" not in text and "until today at 07:00." in shown(2, day=TODAY + DAY)[1]
+    # From 07:00 on nothing is bought any more, also before the check of that hour has said so.
+    approval, text = shown(7, 2, TODAY + DAY)
+    assert approval == {"until": None, "why": "There is no price for this hour."}
+    assert ("It was approved, but it was not bought. There is no price for this hour.") in text
+
+
+def test_an_approval_that_ended_without_a_trade_says_why(world):
+    first = f"{TODAY - DAY}-SOL"
+    world.memo(TODAY - DAY, idea("SOL"))
+    world.judged(first, "fund", "fund", when=at(TODAY - DAY, 8, 55))
+    unlock = "A large unlock comes on {} and the trade could be open."
+    world.hour(TODAY - DAY, 10, waiting={first: unlock.format("2027-01-20")},
+               problems=["SOL has no price."])
+    why = f"The approval ended with the next morning. The last reason: {unlock}"
+    world.hour(TODAY, 7, problems=[
+        f"SOL was approved and was not bought. {why.format('2027-01-20')}"])
+    second = approved_idea(world)
+    world.hour(TODAY, 9, waiting={second: "It was approved after this hour began."})
+    ended = "SOL was approved and was not bought. The price reached the target first."
+    world.hour(TODAY, 10, problems=[ended])
+    now = at(TODAY, 10)
+    today, before = world.data(now)["ideas"]
+    assert before["approval"] == {"until": None, "why": why.format("2027-01-20")}
+    assert today["approval"] == {"until": None, "why": "The price reached the target first."}
+    text = Browser(world.store, now=now).signed_in().open().text
+    why = why.format("20 January 2027")
+    assert f"It was approved, but it was not bought. {why}" in text
+    assert f"Today at 07:00: SOL was approved and was not bought. {why}" in text
+    assert "it was not bought. The price reached the target first." in text
+
+
+def test_an_approved_idea_in_bitcoin_is_never_waited_for(world):
+    approved_idea(world, "BTC", steady_coin=True, gates=[
+        ("followed_only", False, "BTC is followed without money: the steady part holds it.")])
+    assert world.data()["ideas"][0]["approval"] is None
     text = Browser(world.store).signed_in().open().text
-    assert "Code buys at the first hourly price that is low enough" in text
-    assert "it was not bought. There was not enough cash to buy SOL." in text
+    assert "It got no money." in text and "the steady part holds it." in text
+
+
+def test_a_trade_that_began_later_than_its_plan_says_so(world):
+    """The result is that of the plan, from the first price worth paying. Both are shown."""
+    idea_id = approved_idea(world)
+    world.fill("buy", "SOL", "1000", "1.24", "4", at(TODAY, 11, 0), idea_id=idea_id)
+    assert world.data(at(TODAY, 12))["ideas"][0]["approval"] is None
+    now = at(TODAY + 3 * DAY, 12)
+    world.followed(idea_id, "TARGET_HIT", 1.9, now, bought_at=at(TODAY, 10, 0), bought_price="1.20")
+    text = Browser(world.store, now=now).signed_in().open().text
+    assert ("The money went in later than the plan did: on 12 January 2027 at 11:00 for $1.24, "
+            "not on 12 January 2027 at 10:00 for $1.20. So the account's result is not that of "
+            "the plan.") in text
+
+
+def test_a_trade_that_began_with_its_plan_says_nothing_about_it(world):
+    idea_id = approved_idea(world)
+    world.fill("buy", "SOL", "1000", "1.20", "4", at(TODAY, 9, 0), idea_id=idea_id)
+    world.followed(idea_id, "TARGET_HIT", 1.9, bought_at=at(TODAY, 9, 0), bought_price="1.20")
+    text = Browser(world.store).signed_in().open().text
+    assert "It reached its target." in text and "later than the plan" not in text
+
+
+def test_an_idea_its_plan_never_bought_does_not_blame_the_price_alone(world):
+    """At or below the exit price it is not bought either, however cheap it was."""
+    idea_id = approved_idea(world)
+    world.followed(idea_id, "NEVER_BOUGHT", None)
+    text = Browser(world.store).signed_in().open().text
+    assert ("Its plan never bought it: no price was low enough, or the price fell to the exit "
+            "price first. So it does not count.") in text
 
 
 def test_an_idea_that_nobody_could_judge_says_why(world):
@@ -1300,7 +1404,8 @@ def busy_year(days=365):
     for n in range(24 * days):
         moment = at(first, 0, 0).astimezone(UTC) + timedelta(hours=n)
         world.put("LOOP_HOUR", f"loop:hour:{moment.isoformat()}", moment, hour=moment,
-                  problems=[], value=f"{100000 + n}.12", steady_gain="10.12", ideas_gain="3.10")
+                  problems=[], waiting={}, no_price=[], no_candle=[], value=f"{100000 + n}.12",
+                  steady_gain="10.12", ideas_gain="3.10")
     return world
 
 

@@ -37,6 +37,12 @@ def new_york_date(at: datetime) -> date:
     return _aware(at).astimezone(NEW_YORK).date()
 
 
+def first_day(started_at: datetime) -> date:
+    """The loop's first day: the date it was started on. Started before 07:00, the loop waits for
+    07:00, and the loop day that is still running then is none of its days."""
+    return new_york_date(started_at)
+
+
 def hour_floor(at: datetime) -> datetime:
     return _aware(at).astimezone(UTC).replace(minute=0, second=0, microsecond=0)
 

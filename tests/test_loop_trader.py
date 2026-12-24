@@ -18,6 +18,7 @@ from catalyst_lab.loop.gates import JUDGES
 from catalyst_lab.loop.market import MarketDown
 from catalyst_lab.loop.model import Fill, HourBar
 from catalyst_lab.loop.reviews import (
+    add_pause,
     ask,
     open_asks,
     pauses,
@@ -44,6 +45,7 @@ LATE = timedelta(minutes=5)  # When the hourly work runs.
 MONDAY = date(2026, 12, 28)
 CENT = D("0.01")
 CLEAN = {"new_on_coinbase": False, "binance_notice": False, "removal_notice": False}
+UNKNOWN_LOSS = "Today's loss cannot be worked out, so nothing is bought."
 VERSIONS = {"scanner": "SCANNER_V1-aaa", "judge_lead": "JUDGE_V1-bbb",
             "judge_second": "JUDGE_V1-ccc"}
 
@@ -135,9 +137,15 @@ class Scene:
 
     def judges(self, result="PASS"):
         """Both judges are set up and have finished their mistake test."""
+        self.seats()
+        self.practice(result)
+
+    def seats(self):
         for seat, version in VERSIONS.items():
             self.put("LOOP_SEAT", f"loop:seat:{seat}:1", {
                 "seat": seat, "version": version, "n": 1, "how": "first", "day": MONDAY})
+
+    def practice(self, result="PASS"):
         for seat in JUDGES:
             for n in range(1, PRACTICE_PAIRS + 1):
                 for memo in "ab":
@@ -244,8 +252,9 @@ def scene():
 
 def test_a_quiet_hour_is_recorded_once_and_then_only_read_back(scene):
     got = scene.hour(ny(MONDAY, 7))
-    assert got == {"hour": "2026-12-28T12:00:00+00:00", "problems": [], "value": "100000",
-                   "steady_gain": "0", "ideas_gain": "0"}
+    assert got == {"hour": "2026-12-28T12:00:00+00:00", "problems": [], "waiting": {},
+                   "no_price": [], "no_candle": [], "value": "100000", "steady_gain": "0",
+                   "ideas_gain": "0"}
     scene.market.down = True  # Nothing is read for an hour that is done.
     assert scene.hour(ny(MONDAY, 7, 59)) == got
     assert [r["_key"] for r in scene.store.all("LOOP_HOUR")] == ["loop:hour:2026-12-28T12"]
@@ -325,7 +334,9 @@ def test_an_idea_decided_while_the_prices_are_read_waits_for_the_next_hour(scene
 
     scene.clock.set(ny(MONDAY + DAY, 9))
     scene.market.hour_open = meanwhile
-    assert scene.hour()["problems"] == []
+    got = scene.hour()
+    assert got["problems"] == got["no_price"] == []
+    assert got["waiting"] == {f"{MONDAY + DAY}-SOL": "It was approved after this hour began."}
     assert len(scene.fills()) == 1 and scene.store.all("LOOP_FOLLOWED") == []
 
 
@@ -392,7 +403,7 @@ def test_a_crash_after_any_write_loses_nothing_and_repeats_nothing(monkeypatch):
     # Three ideas and both steady coins sold, both limits, two pauses with their requests, the wait
     # that was met, three results and the hour itself.
     assert writes == 16 and len(whole.store.all("LOOP_FOLLOWED")) == 3
-    assert "LTC was approved and is not bought" in whole.hour()["problems"][0]
+    assert list(whole.hour()["waiting"]) == [f"{MONDAY + DAY}-LTC"]
     for fatal in range(1, writes + 1):
         scene = busy_hour()
         put, count = MemoryStore._Transaction.put, []
@@ -419,13 +430,15 @@ def test_an_approved_idea_is_bought_at_the_next_hour(scene):
     scene.judges()
     scene.morning()
     (idea,) = scene.ideas({}, at=ny(MONDAY, 8, 1))
-    assert scene.hour(ny(MONDAY, 8, 5))["ideas_gain"] == "0"  # 08:00 began before the decision.
+    got = scene.hour(ny(MONDAY, 8, 5))
+    assert got["ideas_gain"] == "0" and got["problems"] == []
+    assert got["waiting"] == {idea: "It was approved after this hour began."}
     got = scene.hour(ny(MONDAY, 9))
     (fill,) = scene.fills()
     assert fill == Fill(f"{idea}:buy", "ideas", "SOL", "buy", D(25), D(100), D("7.5"),
                         floor(ny(MONDAY, 9)), idea, fill.reason)
     assert near(got["value"], "99992.50") and near(got["ideas_gain"], "-7.50")
-    assert got["problems"] == []
+    assert got["problems"] == [] and got["waiting"] == {}
     scene.until(ny(MONDAY, 23))
     assert len(scene.fills()) == 1
 
@@ -446,22 +459,42 @@ def test_it_waits_for_a_price_worth_paying_until_the_next_morning(scene):
     scene.market.level("SOL", floor(ny(MONDAY, 8)), 102)
     scene.market.level("SOL", floor(ny(MONDAY, 14)), 101)
     (idea,) = scene.ideas({}, at=ny(MONDAY, 8, 40))
-    assert scene.until(ny(MONDAY, 13))["problems"] == [] and scene.fills() == []
-    scene.hour(ny(MONDAY, 14))
+    got = scene.until(ny(MONDAY, 13))
+    assert got["problems"] == [] and scene.fills() == []
+    assert got["waiting"] == {
+        idea: "The price, 102, is above the highest price worth paying, 101."}
+    assert scene.hour(ny(MONDAY, 14))["waiting"] == {}
     assert [(fill.price, fill.at) for fill in scene.fills()] == [
         (D(101), floor(ny(MONDAY, 14)))]
 
 
-def test_an_approval_ends_with_the_next_morning(scene):
+def test_an_approval_ends_with_the_next_morning_and_that_is_told_once(scene):
     scene.judges()
     scene.morning()
     scene.market.level("SOL", floor(ny(MONDAY, 8)), 102)
     scene.market.level("SOL", run_time(MONDAY + DAY), 100)
     (idea,) = scene.ideas({}, at=ny(MONDAY, 8, 40))
-    scene.until(ny(MONDAY + DAY, 7))
+    got = scene.until(ny(MONDAY + DAY, 6))
+    assert list(got["waiting"]) == [idea] and got["problems"] == []
+    got = scene.hour(ny(MONDAY + DAY, 7))
+    assert got["waiting"] == {} and got["problems"] == [
+        "SOL was approved and was not bought. The approval ended with the next morning. The last "
+        "reason: The price, 102, is above the highest price worth paying, 101."]
     assert scene.fills() == [] and scene.result(idea) is None
-    scene.hour(ny(MONDAY + DAY, 8))
+    got = scene.hour(ny(MONDAY + DAY, 8))
+    assert got["waiting"] == {} and got["problems"] == []
     assert scene.fills() == [] and scene.result(idea)["status"] == "NEVER_BOUGHT"
+
+
+def test_an_approval_that_no_hour_could_use_is_told_too(scene):
+    scene.judges()
+    scene.morning()
+    scene.until(ny(MONDAY + DAY, 6))
+    scene.ideas({}, at=ny(MONDAY + DAY, 6, 20))
+    got = scene.hour(ny(MONDAY + DAY, 7))
+    assert got["problems"] == [
+        "SOL was approved and was not bought. The approval ended with the next morning."]
+    assert scene.hour(ny(MONDAY + DAY, 8))["problems"] == [] and scene.fills() == []
 
 
 @pytest.mark.parametrize("said", [
@@ -471,35 +504,40 @@ def test_one_judge_is_not_enough(scene, said):
     scene.judges()
     scene.morning()
     scene.ideas(said, at=ny(MONDAY, 8, 40))
-    assert scene.hour(ny(MONDAY, 9))["problems"] == [] and scene.fills() == []
+    got = scene.hour(ny(MONDAY, 9))
+    assert got["problems"] == [] and got["waiting"] == {} and scene.fills() == []
 
 
 def test_no_money_before_both_judges_passed_their_test(scene):
     scene.judges(result="FAIL")
     scene.morning()
-    scene.ideas({"gates": ["judges_tested"]}, at=ny(MONDAY, 8, 40))
-    # The decision said so already, so the hour does not say it again.
-    assert scene.hour(ny(MONDAY, 9))["problems"] == [] and scene.fills() == []
+    (idea,) = scene.ideas({"gates": ["judges_tested"]}, at=ny(MONDAY, 8, 40))
+    got = scene.hour(ny(MONDAY, 9))
+    assert got["waiting"] == {idea: "The judges have not both passed the mistake test."}
+    assert got["problems"] == [] and scene.fills() == []
 
 
 def test_bitcoin_ideas_are_followed_without_money(scene):
     scene.judges()
     scene.morning()
     (idea,) = scene.ideas({"coin": "BTC", "gates": ["followed_only"]}, at=ny(MONDAY, 8, 40))
-    scene.hour(ny(MONDAY, 9))
     scene.market.set_hour("BTC", floor(ny(MONDAY, 9)), 100, 121, 100, 121)
-    assert scene.hour(ny(MONDAY, 10))["problems"] == [] and scene.fills() == []
+    for hour in (9, 10):  # It never waits for money, so there is nothing to tell when it ends.
+        got = scene.hour(ny(MONDAY, hour))
+        assert got["problems"] == [] and got["waiting"] == {} and scene.fills() == []
     assert scene.result(idea)["status"] == "TARGET_HIT"
 
 
-def test_a_gate_that_closed_after_the_decision_is_told(scene):
+def test_every_gate_is_checked_again_and_not_taken_from_the_decision(scene):
+    """At the decision a limit stopped ADA and nothing stopped SOL. Now it is the other way."""
     scene.judges()
     scene.morning()
-    scene.ideas({}, {"coin": "ADA", "gates": ["day_limit"]}, at=ny(MONDAY, 8, 40))
-    scene.put("LOOP_LIMIT", f"loop:{MONDAY}:limit:2", {"level": 2, "loss": 0.02, "at": scene.now})
-    (told,) = scene.hour(ny(MONDAY, 9))["problems"]
-    assert told.startswith("SOL was approved and is not bought. The account lost too much")
-    assert scene.hour(ny(MONDAY, 10))["problems"] == [] and scene.fills() == []
+    sol, _ = scene.ideas({"kind": "event"}, {"coin": "ADA", "gates": ["day_limit"]},
+                         at=ny(MONDAY, 8, 40))
+    add_pause(scene.store, "type:event", "It lost too much.", scene.now)
+    got = scene.hour(ny(MONDAY, 9))
+    assert got["waiting"] == {sol: "It lost too much."} and got["problems"] == []
+    assert [fill.coin for fill in scene.fills()] == ["ADA"]
 
 
 def test_the_gain_is_worked_out_from_the_price_of_the_hour(scene):
@@ -507,29 +545,32 @@ def test_the_gain_is_worked_out_from_the_price_of_the_hour(scene):
     is needed. At 101, still a price worth paying, it is 0.6 of 101."""
     scene.judges()
     scene.morning()
-    scene.ideas({"target": "108"}, {"coin": "ADA", "target": "108"}, at=ny(MONDAY, 8, 40))
+    _, ada = scene.ideas({"target": "108"}, {"coin": "ADA", "target": "108"},
+                         at=ny(MONDAY, 8, 40))
     scene.market.level("ADA", floor(ny(MONDAY, 9)), 101)
-    (told,) = scene.hour(ny(MONDAY, 9))["problems"]
-    assert "ADA was approved" in told and "gain is 0.59% and at least 1.20%" in told
+    assert scene.hour(ny(MONDAY, 9))["waiting"] == {
+        ada: "The expected gain is 0.59% and at least 1.20% is needed."}
     assert [fill.coin for fill in scene.fills()] == ["SOL"]
 
 
-@pytest.mark.parametrize(("today", "bought"), [(False, False), (True, True)])
-def test_a_release_day_ends_and_begins_at_midnight(scene, today, bought):
-    """The price is worth paying from midnight on. Then Tuesday's releases count, and not Monday's
-    any more."""
+@pytest.mark.parametrize(("release", "told"), [
+    (0, "The idea was written on the day of an inflation release"),
+    (1, "Today is an inflation release"), (2, None)])
+def test_releases_of_both_days_of_an_approval_count(scene, release, told):
+    """The price is worth paying from midnight on. The idea is from Monday, and it is Tuesday."""
     scene.judges()
-    scene.morning(calendar={"event_today": today, "next_14_days": [
-        {"date": str(MONDAY + (0 if today else 1) * DAY), "name": "CPI"}]})
-    scene.ideas({"gates": ["price", *["calendar"] * today]}, at=ny(MONDAY, 8, 40))
+    scene.morning(calendar={"event_today": release == 0, "next_14_days": [
+        {"date": str(MONDAY + release * DAY), "name": "CPI"}]})
+    (idea,) = scene.ideas({}, at=ny(MONDAY, 8, 40))
     scene.market.level("SOL", floor(ny(MONDAY, 9)), 105)
     midnight = floor(ny(MONDAY + DAY, 0))
     scene.market.level("SOL", midnight, 100)
     scene.until(ny(MONDAY, 23))
     assert scene.fills() == []
-    told = scene.hour(ny(MONDAY + DAY, 0))["problems"]
-    assert [fill.at for fill in scene.fills()] == [midnight] * bought
-    assert bought or "Today is an inflation release" in told[0]
+    got = scene.hour(ny(MONDAY + DAY, 0))
+    scene.until(ny(MONDAY + DAY, 9))
+    assert [fill.at for fill in scene.fills()] == ([] if told else [midnight])
+    assert got["waiting"][idea].startswith(told) if told else got["waiting"] == {}
 
 
 def test_the_best_idea_goes_first_when_places_are_short(scene):
@@ -540,62 +581,276 @@ def test_the_best_idea_goes_first_when_places_are_short(scene):
     # The lower of the two chances counts, so ADA is the weakest.
     ids = scene.ideas({"coin": "ADA", "chances": (0.95, 0.5)}, {"chances": (0.7, 0.8)},
                       {"coin": "XRP", "chances": (0.6, 0.6)}, day=tuesday, at=ny(tuesday, 8, 40))
-    (told,) = scene.hour(ny(tuesday, 9))["problems"]
+    got = scene.hour(ny(tuesday, 9))
     assert [fill.idea_id for fill in scene.fills("buy")][1:] == [ids[1], ids[2]]
-    assert told == "ADA was approved and is not bought. 3 ideas are already open."
+    assert got["waiting"] == {ids[0]: "3 ideas are already open."} and got["problems"] == []
 
 
-def test_a_place_that_comes_free_later_does_not_buy_at_another_price(scene):
-    """What is bought is what is graded: the first price worth paying, or no money."""
+def full_book(scene, *ideas):
+    """Tuesday at 09:00. Three trades are open, and the new ideas have to wait."""
     scene.bought({"coin": "LTC"}, {"coin": "XRP"}, {"coin": "UNI"})
     tuesday = MONDAY + DAY
-    scene.until(ny(tuesday, 7))
     scene.morning(tuesday)
-    (idea,) = scene.ideas({}, day=tuesday, at=ny(tuesday, 8, 40))
-    scene.market.set_hour("LTC", floor(ny(tuesday, 9)), 100, 121, 100, 121)
-    scene.until(ny(tuesday, 9))
-    scene.hour(ny(tuesday, 10))
-    assert scene.sold().coin == "LTC"
-    scene.until(ny(tuesday, 20))
+    ids = scene.ideas(*(ideas or [{}]), day=tuesday, at=ny(tuesday, 8, 40))
+    assert scene.hour(ny(tuesday, 9))["waiting"] == dict.fromkeys(ids, "3 ideas are already open.")
+    return ids
+
+
+def leaves(scene, coin, hour):
+    """The trade in ``coin`` reaches its target, so its place is free at ``hour`` on Tuesday."""
+    scene.market.set_hour(coin, floor(ny(MONDAY + DAY, hour)) - HOUR, 100, 121, 100, 100)
+
+
+def test_a_place_that_comes_free_is_used_at_the_price_of_that_hour(scene):
+    """The trade starts later than the plan, so both end differently. Its size, its holding time
+    and its price are its own. Its exit and its target are those of the memo."""
+    tuesday = MONDAY + DAY
+    (idea,) = full_book(scene, {"hold_days": 1})
+    leaves(scene, "LTC", 12)
+    scene.market.level("SOL", floor(ny(tuesday, 12)), 98)
+    assert list(scene.until(ny(tuesday, 11))["waiting"]) == [idea]
+    got = scene.hour(ny(tuesday, 12))
+    assert got["waiting"] == {} and got["problems"] == []
+    buy = scene.fills()[-1]
+    assert (buy.idea_id, buy.price, buy.at) == (idea, D(98), floor(ny(tuesday, 12)))
+    assert near(buy.qty * 98, D(got["value"]) * D("0.025") + buy.cost * D("0.025"))
+    scene.until(ny(tuesday + DAY, 9))  # The plan is over: it began at 09:00.
+    assert scene.result(idea)["bought_at"] == floor(ny(tuesday, 9)).isoformat()
+    assert (scene.result(idea)["bought_price"], scene.result(idea)["status"]) == ("100", "TIME_UP")
+    assert idea in book(scene.store).open_ideas()
+    scene.until(ny(tuesday + DAY, 12))
+    assert (scene.fills()[-1].side, scene.fills()[-1].at) == ("sell", floor(ny(tuesday + DAY, 12)))
+
+
+def test_the_best_of_the_waiting_ideas_gets_the_place(scene):
+    good, best = full_book(scene, {"chances": (0.6, 0.6)}, {"coin": "ADA", "chances": (0.7, 0.7)})
+    leaves(scene, "LTC", 11)
+    got = scene.until(ny(MONDAY + DAY, 11))
+    assert scene.fills()[-1].idea_id == best
+    assert got["waiting"] == {good: "3 ideas are already open."}
+
+
+def test_a_second_idea_for_a_coin_waits_until_the_first_trade_is_sold(scene):
+    first, *_ = scene.bought({}, {"coin": "ADA"})
+    tuesday = MONDAY + DAY
+    scene.morning(tuesday)
+    (second,) = scene.ideas({}, day=tuesday, at=ny(tuesday, 8, 40))
+    assert scene.until(ny(tuesday, 10))["waiting"] == {second: "An idea in SOL is already open."}
+    scene.schedules = {"SOL": [tuesday + 7 * DAY]}  # Sells the first one. The sheet is older.
+    scene.hour(ny(tuesday, 11))
+    assert [(fill.idea_id, fill.side) for fill in scene.fills()[-2:]] == [
+        (first, "sell"), (second, "buy")]
+
+
+@pytest.mark.parametrize(("low", "high", "status", "told"), [
+    (92, 100, "EXIT_HIT", "The price reached the exit price first."),
+    (100, 120, "TARGET_HIT", "The price reached the target first.")])
+def test_an_approval_ends_when_the_plan_is_over(scene, low, high, status, told):
+    """There is a place from 11:00 on, and the price is worth paying. But by its own plan the idea
+    was bought at 09:00 and has been sold since."""
+    tuesday = MONDAY + DAY
+    (idea,) = full_book(scene)
+    leaves(scene, "LTC", 11)
+    scene.market.set_hour("SOL", floor(ny(tuesday, 10)), 100, high, low, 100)
+    got = scene.until(ny(tuesday, 11))
+    assert got["waiting"] == {} and got["problems"] == [
+        f"SOL was approved and was not bought. {told} The last reason: 3 ideas are already open."]
+    assert scene.result(idea)["status"] == status
+    assert scene.until(ny(tuesday, 20))["problems"] == []
     assert idea not in {fill.idea_id for fill in scene.fills()}
 
 
-def test_a_buying_hour_that_went_by_unchecked_gives_no_money_and_is_told_once(scene):
+@pytest.mark.parametrize("before", [103, 100])
+def test_one_price_at_the_exit_ends_an_idea_that_was_not_bought(scene, before):
+    """Whether by its plan it still waits for its price or is bought already. It ends in that hour,
+    and stays so when the price is back and even when that candle is gone."""
+    tuesday = MONDAY + DAY
+    scene.market.level("SOL", floor(ny(tuesday, 9)), before)
+    scene.bought({"coin": "LTC"}, {"coin": "XRP"}, {"coin": "UNI"})
+    scene.morning(tuesday)
+    (idea,) = scene.ideas({}, day=tuesday, at=ny(tuesday, 8, 40))
+    leaves(scene, "LTC", 12)
+    scene.market.set_hour("SOL", floor(ny(tuesday, 11)), 92, 100, 92, 100)
+    scene.market.level("SOL", floor(ny(tuesday, 12)), 100)
+    assert list(scene.until(ny(tuesday, 10))["waiting"]) == [idea]
+    got = scene.hour(ny(tuesday, 11))
+    (told,) = got["problems"]
+    assert "The price reached the exit price first. The last reason: " in told
+    assert got["waiting"] == {}
+    scene.market.drop_hour("SOL", floor(ny(tuesday, 11)))
+    got = scene.hour(ny(tuesday, 12))
+    assert got["problems"] == [] and got["waiting"] == {}
+    assert idea not in {fill.idea_id for fill in scene.fills()}
+
+
+def test_a_price_at_the_exit_from_before_the_decision_does_not_end_the_approval(scene):
+    scene.judges()
+    scene.morning()
+    scene.market.set_hour("SOL", floor(ny(MONDAY, 8)), 90, 100, 90, 100)
+    (idea,) = scene.ideas({}, at=ny(MONDAY, 8, 3))
+    assert list(scene.hour(ny(MONDAY, 8))["waiting"]) == [idea]
+    scene.hour(ny(MONDAY, 9))
+    assert [fill.at for fill in scene.fills()] == [floor(ny(MONDAY, 9))]
+
+
+def test_after_an_outage_an_idea_is_bought_at_the_price_of_the_running_hour(scene):
+    """By its plan it was bought at 09:00. The money starts at 11:00."""
     scene.judges()
     scene.morning()
     scene.hour(ny(MONDAY, 8))
     (idea,) = scene.ideas({}, at=ny(MONDAY, 8, 40))
-    told = scene.hour(ny(MONDAY, 11))["problems"]
-    assert told == ["The hourly checks did not run for 2 hours before this one.",
-                    "SOL could have been bought at 09:00 New York time, but that hour was not "
-                    "checked. It gets no paper money."]
-    assert scene.hour(ny(MONDAY, 12))["problems"] == [] and scene.fills() == []
+    scene.market.level("SOL", floor(ny(MONDAY, 11)), 101)
+    got = scene.hour(ny(MONDAY, 11))
+    assert got["problems"] == ["The hourly checks did not run for 2 hours before this one."]
+    assert [(fill.idea_id, fill.price, fill.at) for fill in scene.fills()] == [
+        (idea, D(101), floor(ny(MONDAY, 11)))]
+    scene.market.set_hour("SOL", floor(ny(MONDAY, 11)), 101, 120, 101, 118)
+    scene.hour(ny(MONDAY, 12))
+    assert scene.sold().price == D(120)
+    assert (scene.result(idea)["bought_at"], scene.result(idea)["bought_price"]) == (
+        floor(ny(MONDAY, 9)).isoformat(), "100")
 
 
-def test_an_idea_that_waited_for_its_price_is_told_too_when_its_hour_went_by(scene):
-    """At its decision only the price stood in the way, and with it what the trade could gain."""
+@pytest.mark.parametrize("seen", [True, False])
+def test_an_approval_that_ended_in_an_outage_is_told_once(scene, seen):
+    """With ``seen`` it was already waiting for a lower price when the checks stopped."""
     scene.judges()
     scene.morning()
-    scene.ideas({"entry_max": "98", "gates": ["price", "worth_it"]},
-                {"coin": "BTC", "entry_max": "98", "gates": ["price", "followed_only"]},
-                at=ny(MONDAY, 8, 40))
-    scene.hour(ny(MONDAY, 9))
-    for coin in ("SOL", "BTC"):
-        scene.market.level(coin, floor(ny(MONDAY, 11)), 97)
-    (_, told) = scene.hour(ny(MONDAY, 13))["problems"]
-    assert told.startswith("SOL could have been bought at 11:00 New York time")
+    scene.hour(ny(MONDAY, 8))
+    scene.market.level("SOL", floor(ny(MONDAY, 9)), 102)
+    scene.market.level("SOL", floor(ny(MONDAY, 10)), 100)
+    scene.ideas({}, at=ny(MONDAY, 8, 40))
+    if seen:
+        assert len(scene.hour(ny(MONDAY, 9))["waiting"]) == 1
+    _, told = scene.hour(ny(MONDAY + DAY, 9))["problems"]
+    assert told.startswith("SOL was approved and was not bought. The approval ended with the next")
+    assert ("The price, 102, is above" in told) == seen
+    assert scene.hour(ny(MONDAY + DAY, 10))["problems"] == [] and scene.fills() == []
 
 
 def test_no_candle_means_no_buy_this_hour(scene):
     scene.judges()
     scene.morning()
-    scene.ideas({}, at=ny(MONDAY, 8, 40))
+    (idea,) = scene.ideas({}, at=ny(MONDAY, 8, 40))
     scene.market.drop_hour("SOL", floor(ny(MONDAY, 9)))
-    assert scene.hour(ny(MONDAY, 9))["problems"] == [
-        "SOL was approved and is not bought. There is no price for this hour."]
-    assert scene.fills() == []
-    assert scene.hour(ny(MONDAY, 10))["problems"] == []
+    got = scene.hour(ny(MONDAY, 9))
+    assert got["waiting"] == {idea: "There is no price for this hour."}
+    assert got["problems"] == [] and scene.fills() == []
+    assert scene.hour(ny(MONDAY, 10))["waiting"] == {}
     assert scene.fills()[0].at == floor(ny(MONDAY, 10))
+
+
+@pytest.mark.parametrize(("late", "bought"), [("100", True), ("102", True), ("92", False)])
+def test_a_candle_that_comes_late_decides_the_plan_and_not_the_price(scene, late, bought):
+    """The candle of 09:00 is there only at 10:00. By then its price cannot be traded at any more,
+    but if it was at the exit, the idea was wrong."""
+    scene.judges()
+    scene.morning()
+    nine = floor(ny(MONDAY, 9))
+    scene.market.set_hour("SOL", nine, late, late, late, late)
+    scene.market.drop_hour("SOL", nine)
+    scene.market.level("SOL", nine + HOUR, 101)
+    (idea,) = scene.ideas({}, at=ny(MONDAY, 8, 40))
+    scene.hour(ny(MONDAY, 9))
+    scene.market.dropped.clear()
+    scene.hour(ny(MONDAY, 10))
+    assert [(fill.price, fill.at) for fill in scene.fills()] == [(D(101), nine + HOUR)] * bought
+    scene.market.set_hour("SOL", nine + HOUR, 101, 120, 101, 118)
+    scene.hour(ny(MONDAY, 11))
+    assert (scene.result(idea)["status"], scene.result(idea)["bought_price"]) == {
+        "100": ("TARGET_HIT", "100"), "102": ("TARGET_HIT", "101"), "92": ("NEVER_BOUGHT", None)}[
+        late]
+
+
+def test_the_hour_names_the_coins_without_a_price_or_a_finished_candle(scene):
+    scene.bought({}, {"coin": "ADA"}, {"coin": "XRP"})
+    ten = floor(ny(MONDAY, 10))
+    scene.market.drop_hour("SOL", ten)
+    scene.market.drop_hour("LTC", ten)  # Nothing needs LTC.
+    scene.market.drop_hour("ADA", ten - HOUR)
+    got = scene.hour(ny(MONDAY, 10))
+    assert (got["no_price"], got["no_candle"]) == (["SOL"], ["ADA"])
+    got = scene.hour(ny(MONDAY, 11))
+    assert (got["no_price"], got["no_candle"]) == ([], ["SOL"])
+
+
+def test_an_idea_that_was_bought_and_sold_is_not_bought_again(scene):
+    """An unlock that was announced since the morning sheet sells it. Every gate would still
+    pass, and by its own plan the idea is open."""
+    (idea,) = scene.bought()
+    scene.schedules = {"SOL": [MONDAY + 7 * DAY]}
+    scene.hour(ny(MONDAY, 10))
+    assert scene.sold().idea_id == idea
+    scene.schedules = {}
+    got = scene.until(ny(MONDAY + DAY, 8))
+    assert len(scene.fills()) == 2 and got["problems"] == [] and got["waiting"] == {}
+    assert all(not record["waiting"] for record in scene.store.all("LOOP_HOUR")[-20:])
+
+
+def test_an_idea_with_any_trade_is_done(scene):
+    """However its trades came into the ledger."""
+    scene.judges()
+    scene.morning()
+    (idea,) = scene.ideas({}, at=ny(MONDAY, 8, 40))
+    other = Book(D(100_000))
+    for fill in (other.buy("ideas", "SOL", D(100), D(100), D(0), floor(scene.now), idea, "-"),
+                 other.sell("ideas", "SOL", D(1), D(100), D(0), floor(scene.now), idea, "-")):
+        scene.put("LOOP_FILL", f"loop:fill:{fill.fill_id}", to_record(fill))
+    got = scene.hour(ny(MONDAY, 9))
+    assert len(scene.fills()) == 2 and got["waiting"] == {} and got["problems"] == []
+
+
+@pytest.mark.parametrize("known_at", [0, 1])
+def test_what_came_after_the_hour_began_does_not_buy_at_its_price(scene, known_at):
+    """The owner ends a pause at 11:00 or one minute later, and the check of 11:00 comes after."""
+    scene.judges()
+    scene.morning()
+    add_pause(scene.store, "ideas", "The ideas lost too much.", scene.now)
+    (idea,) = scene.ideas({}, at=ny(MONDAY, 8, 40))
+    assert scene.until(ny(MONDAY, 10))["waiting"] == {idea: "The ideas lost too much."}
+    scene.clock.set(ny(MONDAY, 11, known_at))
+    scene.yes()
+    scene.hour(ny(MONDAY, 11))
+    scene.hour(ny(MONDAY, 12))
+    assert [fill.at for fill in scene.fills()] == [floor(ny(MONDAY, 11 + known_at))]
+
+
+def test_a_yes_to_growing_after_the_hour_began_does_not_change_its_size(scene):
+    scene.judges()
+    scene.morning()
+    scene.ideas({}, at=ny(MONDAY, 8, 40))
+    scene.clock.set(ny(MONDAY, 9, 1))
+    asked = ask(scene.store, "grow", {"scanner": 1}, "Grow?", scene.now)
+    scene.put("LOOP_ANSWER", f"loop:ask:{asked}:answer", {"ask_id": asked, "yes": True})
+    scene.hour(ny(MONDAY, 9))
+    assert near(scene.fills()[0].qty * 100, 2500)
+
+
+def test_judges_that_pass_after_the_hour_began_count_from_the_next_one(scene):
+    scene.seats()
+    scene.morning()
+    (idea,) = scene.ideas({"gates": ["judges_tested"]}, at=ny(MONDAY, 8, 40))
+    scene.clock.set(ny(MONDAY, 9, 1))
+    scene.practice()
+    assert scene.hour(ny(MONDAY, 9))["waiting"] == {
+        idea: "The judges have not both passed the mistake test."}
+    scene.hour(ny(MONDAY, 10))
+    assert [fill.at for fill in scene.fills()] == [floor(ny(MONDAY, 10))]
+
+
+def test_a_tested_judge_that_takes_over_after_the_hour_began_counts_from_the_next_one(scene):
+    scene.judges()
+    seat = {"seat": "judge_lead", "how": "first", "day": MONDAY}
+    scene.put("LOOP_SEAT", "loop:seat:judge_lead:2", seat | {"version": "untested", "n": 2})
+    scene.morning()
+    (idea,) = scene.ideas({"gates": ["judges_tested"]}, at=ny(MONDAY, 8, 40))
+    scene.clock.set(ny(MONDAY, 9, 1))
+    scene.put("LOOP_SEAT", "loop:seat:judge_lead:3",
+              seat | {"version": VERSIONS["judge_lead"], "n": 3})
+    assert scene.hour(ny(MONDAY, 9))["waiting"] == {
+        idea: "The judges have not both passed the mistake test."}
+    scene.hour(ny(MONDAY, 10))
+    assert [fill.at for fill in scene.fills()] == [floor(ny(MONDAY, 10))]
 
 
 def test_an_idea_is_bought_once_even_when_its_candle_is_gone_later(scene):
@@ -622,7 +877,7 @@ def test_the_size_follows_the_account(scene):
 
 # With the second amount, the cash covers the trade and not its cost.
 @pytest.mark.parametrize("spent", [98_000, 97_213])
-def test_not_enough_cash_means_no_buy_and_says_so(scene, spent):
+def test_not_enough_cash_waits_until_there_is_enough(scene, spent):
     scene.judges()
     scene.morning(value=False)
     fill = Book(D(100_000)).buy("steady", "BTC", D(spent), D(100), D("0.003"),
@@ -630,10 +885,16 @@ def test_not_enough_cash_means_no_buy_and_says_so(scene, spent):
     scene.put("LOOP_FILL", "loop:fill:test", to_record(fill))
     scene.put("LOOP_VALUE", f"loop:{MONDAY}:value",
               account(scene.store, scene.market, scene.now))
-    scene.ideas({}, at=ny(MONDAY, 8, 40))
+    (idea,) = scene.ideas({}, at=ny(MONDAY, 8, 40))
     got = scene.hour(ny(MONDAY, 9))
-    assert got["problems"] == ["There was not enough cash to buy SOL."]
-    assert len(scene.fills()) == 1 and near(got["value"], 100_000 - spent * D("0.003"))
+    assert got["waiting"] == {idea: "There was not enough cash to buy SOL."}
+    assert got["problems"] == [] and len(scene.fills()) == 1
+    assert near(got["value"], 100_000 - spent * D("0.003"))
+    sale = book(scene.store).sell("steady", "BTC", fill.qty, D(100), D("0.003"),
+                                  floor(scene.now), None, "-", fill_id="sale")
+    scene.put("LOOP_FILL", "loop:fill:sale", to_record(sale))
+    assert scene.hour(ny(MONDAY, 10))["waiting"] == {}
+    assert (scene.fills()[-1].idea_id, scene.fills()[-1].at) == (idea, floor(ny(MONDAY, 10)))
 
 
 def test_after_a_yes_to_growing_an_idea_gets_twice_as_much(scene):
@@ -950,19 +1211,22 @@ def limits(scene):
 def test_a_2_percent_day_stops_buying_until_the_next_morning(scene):
     scene.judges()
     with_steady(scene)
-    scene.ideas({}, day=MONDAY, at=ny(MONDAY, 8, 40))
+    (idea,) = scene.ideas({}, day=MONDAY, at=ny(MONDAY, 8, 40))
     scene.market.level("BTC", floor(ny(MONDAY, 9)), 80)  # 2,000 of 100,000, and 60 in costs.
     scene.market.level("BTC", floor(ny(MONDAY, 10)), 100)
-    (told,) = scene.hour(ny(MONDAY, 9))["problems"]
-    assert "Nothing new is bought" in told and limits(scene) == [(f"loop:{MONDAY}:limit:2", 2)]
+    told = "The account lost too much since the morning run. Nothing new is bought."
+    assert scene.hour(ny(MONDAY, 9))["waiting"] == {idea: told}
+    assert limits(scene) == [(f"loop:{MONDAY}:limit:2", 2)]
     (record,) = scene.store.all("LOOP_LIMIT")
     assert record["loss"] == pytest.approx(0.0206) and record["at"] == "2026-12-28T14:00:00+00:00"
     # It stays on although the loss is gone, also on a morning that has no value yet.
     tuesday = MONDAY + DAY
-    scene.until(ny(tuesday, 7))
+    assert scene.until(ny(tuesday, 7))["problems"] == [
+        "SOL was approved and was not bought. The approval ended with the next morning. The last "
+        f"reason: {told}"]
     scene.morning(tuesday, value=False)
-    scene.ideas({"coin": "ADA"}, day=tuesday, at=ny(tuesday, 7, 20))
-    assert len(scene.hour(ny(tuesday, 8))["problems"]) == 1 and len(scene.fills()) == 2
+    (idea,) = scene.ideas({"coin": "ADA"}, day=tuesday, at=ny(tuesday, 7, 20))
+    assert scene.hour(ny(tuesday, 8))["waiting"] == {idea: told} and len(scene.fills()) == 2
     # A morning whose value is not known has not succeeded either.
     scene.put("LOOP_VALUE", f"loop:{tuesday}:value", {"value": None})
     wednesday = tuesday + DAY
@@ -1044,10 +1308,15 @@ def test_an_idea_is_not_bought_while_the_account_has_no_value(scene):
     tuesday = MONDAY + DAY
     scene.until(ny(tuesday, 7))
     scene.morning(tuesday)
-    scene.ideas({}, day=tuesday, at=ny(tuesday, 10, 40))
+    (idea,) = scene.ideas({}, day=tuesday, at=ny(tuesday, 10, 40))
     got = scene.hour(ny(tuesday, 11))
     assert got["value"] is None and len(scene.fills()) == 1
-    assert "Today's loss cannot be worked out, so no idea is bought." in got["problems"]
+    assert got["waiting"] == {idea: UNKNOWN_LOSS}
+    assert scene.until(ny(tuesday, 15))["waiting"] == {idea: UNKNOWN_LOSS}
+    assert scene.until(ny(tuesday, 16))["value"] is None
+    scene.market.dropped.clear()  # LTC trades again.
+    assert scene.hour(ny(tuesday, 17))["waiting"] == {}
+    assert scene.fills()[-1].idea_id == idea
 
 
 def test_a_loss_that_cannot_be_worked_out_buys_and_sells_nothing(scene):
@@ -1072,14 +1341,13 @@ def test_a_loss_that_cannot_be_worked_out_buys_and_sells_nothing(scene):
     assert scene.fills("sell") == [] and limits(scene) == []
 
 
-@pytest.mark.parametrize(("gates", "told"), [
-    ([], ["Today's loss cannot be worked out, so no idea is bought."]), (["market"], []),
-    (["price", "worth_it"], ["Today's loss cannot be worked out, so no idea is bought."])])
-def test_an_approved_idea_is_not_bought_while_the_loss_is_unknown(scene, gates, told):
+def test_an_approved_idea_is_not_bought_before_the_morning_has_a_value(scene):
     scene.judges()
     scene.morning(value=False)
-    scene.ideas({"gates": gates}, at=ny(MONDAY, 8, 40))
-    assert scene.hour(ny(MONDAY, 9))["problems"] == told and scene.fills() == []
+    (idea,) = scene.ideas({}, at=ny(MONDAY, 8, 40))
+    got = scene.hour(ny(MONDAY, 9))
+    assert got["waiting"] == {idea: UNKNOWN_LOSS}
+    assert got["problems"] == [] and scene.fills() == []
 
 
 # --- The steady part's protection -------------------------------------------------------------
@@ -1183,9 +1451,8 @@ def test_losing_2_percent_pauses_the_ideas_and_a_yes_starts_the_count_again(scen
     tuesday, wednesday = MONDAY + DAY, MONDAY + 2 * DAY
     scene.until(ny(tuesday, 7))
     scene.morning(tuesday)
-    scene.ideas({"coin": "LTC"}, day=tuesday, at=ny(tuesday, 8, 40))
-    (told,) = scene.hour(ny(tuesday, 9))["problems"]
-    assert "LTC was approved and is not bought. The ideas lost" in told
+    (idea,) = scene.ideas({"coin": "LTC", "entry_max": "99"}, day=tuesday, at=ny(tuesday, 8, 40))
+    assert "The ideas lost 2.3%" in scene.hour(ny(tuesday, 9))["waiting"][idea]
     scene.clock.set(ny(tuesday, 9, 30))
     scene.yes()
     scene.until(ny(wednesday, 7))
@@ -1247,10 +1514,10 @@ def test_nothing_is_bought_in_the_hour_in_which_a_pause_begins(scene):
     tuesday = MONDAY + DAY
     scene.until(ny(tuesday, 7))
     scene.morning(tuesday)
-    scene.ideas({"coin": "LTC"}, day=tuesday, at=ny(tuesday, 8, 40))
+    (idea,) = scene.ideas({"coin": "LTC"}, day=tuesday, at=ny(tuesday, 8, 40))
     assert pauses(scene.store) == {}
     scene.market.level("XRP", floor(ny(tuesday, 9)), "96.27")
-    (told,) = scene.hour(ny(tuesday, 9))["problems"]
+    told = scene.hour(ny(tuesday, 9))["waiting"][idea]
     assert set(pauses(scene.store)) == {"ideas"} and "The ideas lost 2.0%" in told
     assert len(scene.fills("buy")) == 3 and limits(scene)[1:] == []
 
@@ -1293,9 +1560,9 @@ def test_a_type_of_idea_is_paused_after_20_losing_results(scene):
 def test_nothing_is_bought_in_the_hour_in_which_its_type_is_paused(scene):
     scene.judges()
     scene.morning()
-    scene.ideas({"kind": "event"}, at=ny(MONDAY, 8, 40))
+    (idea,) = scene.ideas({"kind": "event"}, at=ny(MONDAY, 8, 40))
     finished(scene, 20)
-    (told,) = scene.hour(ny(MONDAY, 9))["problems"]
+    told = scene.hour(ny(MONDAY, 9))["waiting"][idea]
     assert "20 finished ideas" in told and scene.fills() == []
 
 
@@ -1405,6 +1672,92 @@ def test_a_late_candle_can_still_change_never_bought(scene):
     scene.market.set_hour("SOL", floor(ny(tuesday, 9)), 105, 125, 105, 120)
     scene.until(ny(tuesday, 10))
     assert scene.result(idea)["status"] == "TARGET_HIT"
+
+
+def test_a_late_candle_can_still_change_an_end_at_the_exit(scene):
+    """10:00 is at the exit. Then the candle of 09:00 comes, and it was worth paying."""
+    scene.morning()
+    (idea,) = scene.ideas({"lead": "reject"}, at=ny(MONDAY, 8, 40))
+    nine = floor(ny(MONDAY, 9))
+    scene.market.drop_hour("SOL", nine)
+    scene.market.set_hour("SOL", nine + HOUR, 91, 100, 91, 100)
+    scene.until(ny(MONDAY, 10))
+    assert scene.result(idea) is None
+    scene.market.dropped.clear()
+    scene.hour(ny(MONDAY, 11))
+    assert (scene.result(idea)["status"], scene.result(idea)["closed_price"]) == ("EXIT_HIT", "91")
+
+
+@pytest.mark.parametrize("hours", [1, 3])
+def test_a_result_waits_for_a_late_candle_that_can_change_it(scene, hours):
+    """08:00 had a price, so it has a candle. That comes hours after the end of the holding time,
+    and it was at the exit."""
+    scene.morning()
+    (idea,) = scene.ideas({"lead": "reject", "hold_days": 1}, at=ny(MONDAY, 8, 40))
+    tuesday = MONDAY + DAY
+    eight = floor(ny(tuesday, 8))
+    scene.market.set_hour("SOL", eight, 100, 100, 90, 95)
+    scene.until(ny(tuesday, 8))
+    scene.market.drop_hour("SOL", eight)
+    scene.until(ny(tuesday, 8 + hours))
+    assert scene.result(idea) is None
+    scene.market.dropped.clear()
+    scene.hour(ny(tuesday, 9 + hours))
+    assert (scene.result(idea)["status"], scene.result(idea)["closed_price"]) == ("EXIT_HIT", "92")
+
+
+def test_the_price_at_the_end_counts_also_when_its_candle_comes_late(scene):
+    scene.morning()
+    (idea,) = scene.ideas({"lead": "reject", "hold_days": 1}, at=ny(MONDAY, 8, 40))
+    end = floor(ny(MONDAY + DAY, 9))
+    scene.market.level("SOL", end, 104)
+    scene.market.level("SOL", end + HOUR, 107)
+    scene.until(ny(MONDAY + DAY, 8))
+    scene.market.drop_hour("SOL", end - HOUR)
+    scene.hour(ny(MONDAY + DAY, 9))
+    scene.market.drop_hour("SOL", end)
+    scene.hour(ny(MONDAY + DAY, 10))
+    assert scene.result(idea) is None
+    scene.market.dropped.clear()
+    scene.hour(ny(MONDAY + DAY, 11))
+    assert (scene.result(idea)["status"], scene.result(idea)["closed_price"]) == ("TIME_UP", "104")
+
+
+def test_a_late_candle_is_waited_for_no_longer_than_a_day(scene):
+    scene.morning()
+    (idea,) = scene.ideas({"lead": "reject", "hold_days": 1}, at=ny(MONDAY, 8, 40))
+    tuesday = MONDAY + DAY
+    scene.until(ny(tuesday, 8))
+    scene.market.drop_hour("SOL", floor(ny(tuesday, 8)))
+    scene.until(ny(tuesday + DAY, 7))
+    assert scene.result(idea) is None
+    scene.hour(ny(tuesday + DAY, 8))
+    got = scene.result(idea)
+    assert (got["status"], got["closed_at"]) == ("TIME_UP", floor(ny(tuesday, 9)).isoformat())
+
+
+@pytest.mark.parametrize(("price", "status"), [(120, "TARGET_HIT"), (92, "NEVER_BOUGHT")])
+def test_candles_that_always_come_late_do_not_hold_a_result_up(scene, price, status):
+    """At every check the last finished candle is missing. It is there at the next one."""
+    scene.morning()
+    (idea,) = scene.ideas({"lead": "reject"}, at=ny(MONDAY, 8, 40))
+    begins = floor(ny(MONDAY, 10 if price == 120 else 9))
+    scene.market.set_hour("SOL", begins, price, price, price, price)
+    for hour in range(9, 13):
+        scene.market.dropped.clear()
+        scene.market.drop_hour("SOL", floor(ny(MONDAY, hour - 1)))
+        scene.hour(ny(MONDAY, hour))
+    assert scene.result(idea)["status"] == status
+
+
+def test_an_idea_that_was_wrong_before_it_was_bought_is_recorded_an_hour_later(scene):
+    scene.morning()
+    (idea,) = scene.ideas({"lead": "reject"}, at=ny(MONDAY, 8, 40))
+    scene.market.set_hour("SOL", floor(ny(MONDAY, 9)), 92, 100, 92, 100)
+    scene.hour(ny(MONDAY, 9))
+    assert scene.result(idea) is None
+    scene.hour(ny(MONDAY, 10))
+    assert (scene.result(idea)["status"], scene.result(idea)["result"]) == ("NEVER_BOUGHT", None)
 
 
 def test_an_incomplete_idea_is_not_followed(scene):
@@ -1529,22 +1882,58 @@ def check(scene):
     assert replayed.cash >= 0
 
 
+def buys_and_waits(scene):
+    """Every approved idea waits from its first hour on, hour after hour, until it is bought or
+    until its approval ends, which is told once. Returns the trades that were bought."""
+    bought = {fill.idea_id: fill for fill in scene.fills("buy") if fill.part == "ideas"}
+    checks = scene.store.all("LOOP_HOUR")
+    hours = [datetime.fromisoformat(check["hour"]) for check in checks]
+    drafts = {entry["idea_id"]: entry["draft"] for memo in scene.store.all("LOOP_MEMO")
+              for entry in memo["ideas"]}
+    ends = [[text.split()[0] for text in check["problems"] if "was not bought." in text]
+            for check in checks]
+    for decision in scene.store.all("LOOP_DECISION"):
+        idea_id, coin, buy = decision["idea_id"], decision["coin"], bought.get(decision["idea_id"])
+        waited = [n for n, check in enumerate(checks) if idea_id in check["waiting"]]
+        if coin in ("BTC", "ETH"):
+            assert buy is None and waited == []
+            continue
+        first = next(n for n, check in enumerate(checks) if check["_at"] > decision["_at"])
+        last = first + len(waited)
+        end = run_time(loop_day(decision["_at"]) + DAY)
+        assert waited == list(range(first, last)) and all(hours[n] < end for n in waited)
+        if buy:
+            assert decision["_at"] < buy.at == hours[last] < end
+            assert D(drafts[idea_id]["exit_price"]) < buy.price <= D(drafts[idea_id]["entry_max"])
+        else:
+            ends[last].remove(coin)
+    assert not any(ends)
+    return bought
+
+
 @pytest.mark.parametrize("seed", [1, 2])
 def test_real_trades_earn_what_their_results_say(seed):
+    """As far as they were bought when their plan began. The others began later than that."""
     scene = a_month(seed)
     sold = {fill.idea_id: fill for fill in scene.fills("sell") if fill.part == "ideas"}
-    bought = {fill.idea_id: fill for fill in scene.fills("buy") if fill.part == "ideas"}
+    bought = buys_and_waits(scene)
     assert len(sold) > 15 and {r["status"] for r in scene.store.all("LOOP_FOLLOWED")} >= {
         "EXIT_HIT", "TARGET_HIT", "TIME_UP"}
+    later = 0
     for idea_id, sale in sold.items():
         buy, result = bought[idea_id], scene.result(idea_id)
+        if result["bought_at"] != buy.at.isoformat():
+            assert result["bought_at"] < buy.at.isoformat() < result["closed_at"]
+            later += 1
+            continue
         exit_price = D(next(entry["draft"]["exit_price"] for memo in scene.store.all("LOOP_MEMO")
                             for entry in memo["ideas"] if entry["idea_id"] == idea_id))
         earned = buy.qty * (sale.price - buy.price) - buy.cost - sale.cost
-        assert result["bought_at"] == buy.at.isoformat() and D(result["bought_price"]) == buy.price
+        assert D(result["bought_price"]) == buy.price
         assert D(result["closed_price"]) == sale.price
         assert result["result"] == pytest.approx(
             float(earned / (buy.qty * (buy.price - exit_price))))
+    assert 0 < later < len(sold) / 2
     assert len(scene.store.all("LOOP_FOLLOWED")) == 57
 
 
@@ -1554,9 +1943,9 @@ def test_outages_and_missing_candles_never_stop_the_loop(seed):
     assert len(scene.fills("sell")) > 10
     for idea_id, fill in book(scene.store).open_ideas().items():
         assert scene.now - fill.at < 5 * DAY, idea_id
-    for buy in (fill for fill in scene.fills("buy") if fill.part == "ideas"):
-        result = scene.result(buy.idea_id)
-        assert result is None or result["bought_at"] == buy.at.isoformat()
+    for idea_id, buy in buys_and_waits(scene).items():
+        result = scene.result(idea_id)
+        assert result is None or result["bought_at"] <= buy.at.isoformat()
 
 
 def test_the_same_hour_in_the_real_ledger():

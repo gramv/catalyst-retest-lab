@@ -21,6 +21,7 @@ from catalyst_lab.loop.days import (
     NEW_YORK,
     REFERENCE_AT,
     RUN_AT,
+    first_day,
     hour_floor,
     loop_day,
     reference_time,
@@ -61,6 +62,7 @@ from catalyst_lab.loop.reviews import (
 )
 from catalyst_lab.loop.rules import (
     AI_TRIES,
+    CLEAN_DAYS,
     COINS,
     HORIZONS,
     HOUR_GRACE_MINUTES,
@@ -78,6 +80,7 @@ from catalyst_lab.loop.unlocks import UnlockBook, fetch_schedules, load_handchec
 
 DAY = timedelta(days=1)
 GRACE = timedelta(minutes=HOUR_GRACE_MINUTES)
+PRICES_AT = time(REFERENCE_AT.hour, HOUR_GRACE_MINUTES)  # The prices of 08:00 are out.
 CANDLE_AT = time(REFERENCE_AT.hour + 1, HOUR_GRACE_MINUTES)  # The 08:00 candle is finished.
 STARTED_BY = ("timer", "person")
 
@@ -106,7 +109,7 @@ STEPS = (
     _Step("news", RUN_AT, ("facts",), before=REFERENCE_AT),
     _Step("forecast", RUN_AT, ("facts",), before=REFERENCE_AT),  # One for each scanner.
     _Step("steady", REFERENCE_AT, ("facts",), priced=True, account=True),
-    _Step("memo", REFERENCE_AT, ("facts",)),
+    _Step("memo", PRICES_AT, ("facts",)),  # After the steady part, which must not wait for it.
     _Step("judges", REFERENCE_AT, ("memo",)),
     _Step("decision", REFERENCE_AT, ("judges",), priced=True),
     _Step("prices", CANDLE_AT, late=True),
@@ -219,15 +222,18 @@ class _Day:
             return "missed", TOO_LATE
         if self.now < _clock(self.day, step.starts):
             return "later", f"It starts at {step.starts:%H:%M}."
-        if waiting := self._news_or_forecast_first(step):
+        if waiting := self._another_first(step):
             return "later", waiting
         if step.priced and not _prices_are_out(self.now):
             return "later", "It waits for the prices of this hour."
         return "due", ""
 
-    def _news_or_forecast_first(self, step) -> str | None:
+    def _another_first(self, step) -> str | None:
         """One AI call can take minutes. So the forecasts wait for the news up to a certain time,
-        and from then on the news waits for them."""
+        and from then on the news waits for them. The memo waits for the turn of the steady part,
+        whatever comes of it."""
+        if step.name == "memo" and self.state("steady").state == "later":
+            return "It waits for the steady part."
         waited = self.now >= run_time(self.day) + timedelta(minutes=NEWS_WAIT_MINUTES)
         if step.name == "forecast" and not waited and self.state("news").state in OPEN:
             return "It waits for the news."
@@ -302,7 +308,7 @@ class _Day:
     @cached_property
     def first(self) -> date | None:
         start = self.view.get("loop:start")
-        return start and loop_day(start["_at"])
+        return start and first_day(start["_at"])
 
     def is_ready(self, seat) -> bool:
         return seat in self.versions and version_approved(self.view, seat, self.versions[seat])
@@ -513,10 +519,11 @@ class Loop:
         the pass if a step had an unexpected error."""
         if started_by not in STARTED_BY:
             raise ValueError(f"A pass is started by one of {STARTED_BY}")
-        day, finished, errors = loop_day(self._now()), [], {}
-        if day < loop_day(self.store.get("loop:start")["_at"]):
-            return []  # The clock was set back.
-        for earlier in self._days_to_close(day):
+        day, first = loop_day(self._now()), first_day(self.store.get("loop:start")["_at"])
+        finished, errors = [], {}
+        if day < first:
+            return []  # It waits for the first 07:00, or the clock was set back.
+        for earlier in self._days_to_close(first, day):
             name = f"{earlier}:done"
             self._touch(earlier, started_by)
             try:
@@ -545,8 +552,7 @@ class Loop:
         if started_by == "person":
             self.store.put("LOOP_TOUCHED", f"loop:{day}:touched", {"by": started_by}, self._now())
 
-    def _days_to_close(self, today) -> list[date]:
-        first = loop_day(self.store.get("loop:start")["_at"])
+    def _days_to_close(self, first, today) -> list[date]:
         closed = {record["day"] for record in self.store.all("LOOP_DONE")}
         days = [first + n * DAY for n in range((today - first).days)]
         return [day for day in days if str(day) not in closed]
@@ -826,8 +832,14 @@ class Loop:
         return [_step_record(day, "reviews")]
 
     def _recheck(self, day):
+        """The check looks back over many days. Each difference is told on the first of them."""
+        found = recheck(self.store, self.market, day)
+        with self._records(day) as records:
+            told = {text for back in range(1, CLEAN_DAYS + 1)
+                    if (before := records.get("recheck", day - back * DAY))
+                    for text in before["differences"]}
         return [_Record("LOOP_RECHECK", f"loop:{day}:recheck",
-                        {"differences": recheck(self.store, self.market, day)})]
+                        {"differences": [text for text in found if text not in told]})]
 
     def _done(self, day):
         """The end of a day. For a day that is over, whatever nobody did is recorded as missed."""

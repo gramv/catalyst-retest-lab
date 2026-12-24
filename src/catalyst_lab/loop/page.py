@@ -33,6 +33,7 @@ from catalyst_lab.loop.days import (
     HOUR,
     NEW_YORK,
     RUN_AT,
+    first_day,
     hour_floor,
     loop_day,
     new_york_date,
@@ -124,7 +125,8 @@ ASK_WORDS = {
 OUTCOME_WORDS = {
     "TARGET_HIT": "It reached its target.", "EXIT_HIT": "It fell to its exit price.",
     "TIME_UP": "Its time ran out, so it was closed at the price of that hour.",
-    "NEVER_BOUGHT": "It never had a price worth paying, so it does not count.",
+    "NEVER_BOUGHT": "Its plan never bought it: no price was low enough, or the price fell to the "
+                    "exit price first. So it does not count.",
     "UNKNOWN": "The result is unknown, because prices were missing.",
     None: "Still being followed."}
 ERROR_WORDS = {
@@ -167,13 +169,14 @@ def page_data(store, now: datetime, versions: dict[str, str]) -> dict:
         start = records.get("loop:start")
         return {
             "now": now, "day": day, "rehearsal": bool(start and start["rehearsal"]),
+            "before_first_day": bool(start) and day < first_day(start["_at"]),
             "steps": _steps(records, day, now, versions), "hour": _hour(records, now),
             "differences": _differences(records, day), "days": _days(records, day),
             "money": start and _money(records, start, now, versions),
             "asks": _asks(records, now, versions), "answers": _answers(records, now),
             "scanner_waits": _waits(records, "scanner", versions),
             "forecast": _forecast(records, day), "scores": _scores(records, day),
-            "memo": _latest_memo(records), **_ideas(records, versions),
+            "memo": _latest_memo(records), **_ideas(records, now, versions),
             "results": _results(records), "clean": _clean(records, day),
             "tried": {"versions": sum(seat["seat"] == "scanner" for seat in
                                       records.all("LOOP_SEAT")),
@@ -318,9 +321,9 @@ def _most(grown) -> dict:
     return {"steady": steady, "ideas": ideas * (GROWN_TIMES if grown else 1)}
 
 
-def _history(hours, first_cash, first_day) -> list[tuple[date, Decimal]]:
+def _history(hours, first_cash, start_day) -> list[tuple[date, Decimal]]:
     """The last known value of each New York day."""
-    days = {first_day: first_cash}
+    days = {start_day: first_cash}
     for hour in hours:
         days[new_york_date(datetime.fromisoformat(hour["hour"]))] = Decimal(hour["value"])
     return list(days.items())[-CHART_DAYS:]
@@ -384,6 +387,9 @@ def _why_ideas(records, now, versions) -> list[str]:
     if judges:
         why.append(f"{' '.join(judges)} No idea gets paper money until both judges have passed "
                    "the mistake test.")
+    if any(check["value"] is None for check in records.all("LOOP_HOUR")[-1:]):
+        why.append("Today's loss cannot be worked out, because a coin it holds has no price. "
+                   "Until it has one, nothing new is bought.")
     why += _why_limit(records)
     why += _why_today(records.get(f"loop:{loop_day(now)}:facts"))
     memo = _latest_memo(records)
@@ -531,21 +537,23 @@ def _latest_memo(records):
         if memos else None
 
 
-def _ideas(records, versions):
+def _ideas(records, now, versions):
     """The latest ideas, whatever became of them."""
     written = [(_key_day(memo), idea) for memo in reversed(records.all("LOOP_MEMO"))
                for idea in memo["ideas"]]
     fills = {(fill["idea_id"], fill["side"]): fill for fill in records.all("LOOP_FILL")}
-    return {"ideas": [_idea(records, versions, day, idea, fills)
+    return {"ideas": [_idea(records, now, versions, day, idea, fills)
                       for day, idea in written[:IDEAS_SHOWN]],
             "ideas_left_out": max(0, len(written) - IDEAS_SHOWN)}
 
 
-def _idea(records, versions, day, idea, fills):
+def _idea(records, now, versions, day, idea, fills):
     idea_id, draft = idea["idea_id"], idea["draft"]
     decision = records.get(f"loop:idea:{idea_id}:decision")
     followed = records.get(f"loop:idea:{idea_id}:followed")
     bought, sold = (fills.get((idea_id, side)) for side in ("buy", "sell"))
+    # An idea in Bitcoin or Ether never gets money, whatever the judges said.
+    approved = bool(decision) and decision["result"] == "fund" and not decision["steady_coin"]
     judges = []
     for seat in JUDGES if not idea["problems"] else ():
         verdict = records.get(f"loop:idea:{idea_id}:judge:{seat}") or {}
@@ -562,24 +570,39 @@ def _idea(records, versions, day, idea, fills):
         **{name: draft.get(name) for name in ("entry_max", "exit_price", "target", "hold_days")},
         "chance": draft.get("chance"), "problems": idea["problems"],
         "back_again": bool(idea["back_again"]), "judges": judges, "decided": bool(decision),
-        "funded": bool(decision) and decision["result"] == "fund",
         "blocked": [gate["reason"] for gate in decision["gates"] if not gate["ok"]]
         if decision else [],
         "status": followed["status"] if followed else None,
         "result": followed["result"] if followed else None,
-        "notes": _notes(records, day, idea) if decision and decision["result"] == "fund"
-        and not bought else [],
+        "approved": approved,
+        "approval": _approval(records, now, decision) if approved and not bought else None,
+        "late": _late(bought, followed) if bought and followed else None,
         "paid": Decimal(bought["qty"]) * Decimal(bought["price"]) if bought else None,
         "made": _cash(bought) + _cash(sold) if bought and sold else None}
 
 
-def _notes(records, day, idea) -> list[str]:
-    """What the hourly checks of that day said about the coin of an idea that was approved."""
-    said = [problem for check in records.all("LOOP_HOUR") if check["problems"]
-            and loop_day(datetime.fromisoformat(check["hour"])) == day
-            for problem in check["problems"]
-            if idea["draft"]["coin"] in re.findall(r"\w+", problem)]
-    return list(dict.fromkeys(said))
+def _approval(records, now, decision) -> dict:
+    """Until when an approved idea without a trade is still tried, None once that is over, and why
+    it was not bought. The hourly checks name it while it waits, and say once that it is over."""
+    until, why = run_time(loop_day(decision["_at"]) + DAY), None
+    over = f"{decision['coin']} was approved and was not bought. "
+    for check in records.all("LOOP_HOUR"):
+        if check["_at"] <= decision["_at"]:
+            continue
+        if decision["idea_id"] in check["waiting"]:
+            why = check["waiting"][decision["idea_id"]]
+        elif said := [text for text in check["problems"] if text.startswith(over)]:
+            return {"until": None, "why": said[0].removeprefix(over)}
+    return {"until": until if now < until else None, "why": why}
+
+
+def _late(bought, followed) -> dict | None:
+    """When the money went in and when the idea's own plan did, if the money came later."""
+    if not followed["bought_at"]:
+        return None
+    money, plan = ({"at": datetime.fromisoformat(at), "price": Decimal(price)} for at, price in (
+        (bought["at"], bought["price"]), (followed["bought_at"], followed["bought_price"])))
+    return {"money": money, "plan": plan} if money["at"] > plan["at"] else None
 
 
 def _results(records):
@@ -853,7 +876,8 @@ def _page(data, status, tokens) -> _Html:
         _tag("header", _tag("h1", "Learning loop"), _p(
             f"{long_date(now)}, {now:%H:%M} New York time. Paper money only.",
             f" The day of {long_date(data['day'])} runs until {RUN_AT:%H:%M}."
-            if data["day"] < now.date() else None, class_="quiet small")),
+            if data["day"] < now.date() and not data["before_first_day"] else None,
+            class_="quiet small")),
         _tag("div", _glance_run(data, status), _glance_money(data), _glance_asks(data),
              class_="glance"),
         _part("Steps today", *_steps_part(data)), _part("Money", *_money_part(data)),
@@ -873,6 +897,8 @@ def _glance_run(data, status):
         wrong, said = True, "No. The timer has stopped, and nothing runs until it is started again."
     elif data["hour"]["late"]:
         wrong, said = True, "Not fully. The hourly check is late."
+    elif data["before_first_day"]:
+        wrong, said = False, f"Not yet. The first day starts at {RUN_AT:%H:%M}."
     elif missed:
         wrong = True
         said = f"Not fully. {_count(missed, 'step was', 'steps were')} missed today."
@@ -956,6 +982,8 @@ def _steps_part(data):
                 _tag("dd", [_p(_strong(step["name"]), f": {step['reason']}") for step in told],
                      _p(f"{_listed(silent)}.") if silent else None),
                 class_="bad" if state == "missed" else None))
+    if data["before_first_day"]:
+        yield _p(f"The first day starts at {RUN_AT:%H:%M}. Until then no step is due.")
     hour = data["hour"]
     checked = f"The latest check was for {_when(hour['at'], data['now'])}." if hour["at"] else \
         "None has run yet."
@@ -963,7 +991,7 @@ def _steps_part(data):
         "dd", _p(f"Exits and loss limits. {checked}"),
         _p("The next one is late.", class_="bad") if hour["late"] else None,
         _p(_left_out(hour), class_="bad") if hour["left_out"] else None,
-        [_p(f"{_when(note['at'], data['now']).capitalize()}: {note['text']}")
+        [_p(f"{_when(note['at'], data['now']).capitalize()}: {_dated(note['text'])}")
          for note in hour["notes"]])))
     yield _tag("dl", rows, class_="states")
     if data["differences"]:
@@ -1222,7 +1250,9 @@ def _idea_card(idea, data):
             if all(prices) else None,
             _p(f"The scanner's own chance of success: {_percent(chance)}. The judges do not see "
                "it.") if type(chance) in (int, float) else None,
-            _p(f"Why it got no money, as of {_long(idea['day'])}:") if idea["blocked"] else None,
+            _p("What stood in the way when it was approved, on "
+               if idea["approved"] else "Why it got no money, as of ",
+               f"{_long(idea['day'])}:") if idea["blocked"] else None,
             _list(map(_dated, idea["blocked"])) if idea["blocked"] else None,
             _p("What was wrong with it:") if idea["problems"] else None,
             _list(map(_plain, idea["problems"])) if idea["problems"] else None,
@@ -1261,18 +1291,33 @@ def _judge_reasons(judge):
 
 
 def _happened(idea, data):
-    money = "It got no money." if idea["paid"] is None else \
-        f"Bought for {_dollars(idea['paid'])}." if idea["made"] is None else \
-        f"With {_dollars(idea['paid'])} in it, the account {_made(idea['made'])}."
     if not idea["decided"]:
         return "Not decided yet."
-    if idea["paid"] is None and idea["funded"] and not idea["blocked"]:
-        money = "It was approved. Code buys at the first hourly price that is low enough, until " \
-            "the next morning." if idea["day"] == data["day"] and not idea["notes"] else \
-            f"It was approved, but it was not bought. {' '.join(idea['notes'])}".strip()
+    approval, late = idea["approval"], idea["late"]
+    money = _not_bought(approval, data["now"]) if approval else \
+        "It got no money." if idea["paid"] is None else \
+        f"Bought for {_dollars(idea['paid'])}." if idea["made"] is None else \
+        f"With {_dollars(idea['paid'])} in it, the account {_made(idea['made'])}."
+    if late:
+        money += f" The money went in later than the plan did: on {_bought(late['money'])}, not " \
+            f"on {_bought(late['plan'])}. So the account's result is not that of the plan."
     result = f" The plan {_at_risk(idea['result'])}, after costs." \
         if idea["result"] is not None else ""
     return f"{OUTCOME_WORDS.get(idea['status'], idea['status'])}{result} {money}"
+
+
+def _not_bought(approval, now) -> str:
+    why = _dated(approval["why"] or "")
+    if approval["until"] is None:
+        return f"It was approved, but it was not bought. {why}".strip()
+    return "It was approved and is not bought yet. " \
+        f"{f'The latest hourly check says: {why} ' if why else ''}" \
+        f"Code tries every hour until {_when(approval['until'], now)}."
+
+
+def _bought(trade) -> str:
+    at = trade["at"].astimezone(NEW_YORK)
+    return f"{_long(at)} at {at:%H:%M} for {_price(trade['price'])}"
 
 
 def _experiments_part(data):
