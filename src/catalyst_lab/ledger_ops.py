@@ -119,6 +119,7 @@ _ATTRIBUTE = (
 _GRANT_OPTION = r"(?:ADMIN|INHERIT|SET) (?:OPTION|TRUE|FALSE)"
 CREATE_ROLE = re.compile(rf"CREATE ROLE ({_IDENT});")
 OWNER_ATTRIBUTES = re.compile(rf"ALTER ROLE {OWNER_ROLE} WITH(?: (?:{_ATTRIBUTE}))+;")
+GRANTOR = re.compile(rf" GRANTED BY {_IDENT};$")
 ROLE_SCRIPT_LINES = (
     re.compile(r""),
     re.compile(r"--[^\\]*"),
@@ -160,6 +161,8 @@ def role_script(raw: bytes) -> tuple[bytes, frozenset[str]]:
     the drill restores as, so its CREATE ROLE and ALTER ROLE lines are dropped: the restore role
     keeps its bootstrap attributes. On a local ledger that ALTER line repeats those attributes;
     a cloud ledger (package cloud) keeps lab_owner NOLOGIN, which must not reach the drill.
+    ``GRANTED BY`` is dropped too: since version 16 PostgreSQL refuses a grant in the name of
+    another superuser than the bootstrap role, and a cloud ledger's grants come from postgres.
     """
     try:
         text = raw.decode("utf-8")
@@ -180,7 +183,7 @@ def role_script(raw: bytes) -> tuple[bytes, frozenset[str]]:
                 continue
         if OWNER_ATTRIBUTES.fullmatch(line):
             continue
-        kept.append(line)
+        kept.append(GRANTOR.sub(";", line))
     return "\n".join(kept).encode(), frozenset(roles)
 
 
