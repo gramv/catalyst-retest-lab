@@ -1,0 +1,150 @@
+"""What an AI seat is, and the scripted stand-in for tests and rehearsals.
+
+A seat answers one request with one JSON object in the shape the request asks for. Who holds a
+seat (provider, model, effort) is a private setting. Whoever holds it, an answer is data for our
+own code to check: it can never call anything here.
+"""
+
+import hashlib
+from collections.abc import Callable
+from dataclasses import dataclass
+from decimal import Decimal
+from typing import Protocol
+
+from catalyst_lab.loop.settings import LoopSettings, SeatConfig
+
+MAX_SEARCHES = 10  # For each reply the provider sends.
+# Input tokens set aside before a call. A web answer reads its pages: the trial memo of December
+# 2026 read about this much.
+INPUT_ALLOWANCE = {False: 30_000, True: 550_000}
+# Providers reject or ignore these in an answer's schema, so our own code checks such limits.
+NOT_IN_A_SCHEMA = {"minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum", "multipleOf",
+                   "minLength", "maxLength", "minItems", "maxItems", "uniqueItems", "oneOf", "not",
+                   "nullable"}
+
+
+@dataclass(frozen=True)
+class SeatRequest:
+    call: str  # Unique for its purpose and day, such as "2026-12-28:forecast:plain".
+    seat: str
+    system: str
+    prompt: str
+    schema: dict
+    web: bool
+    max_tokens: int
+    other_model_ok: bool  # May the provider let another of its models answer?
+    prompt_version: str
+
+    def __post_init__(self):
+        _check_schema(self.schema)
+
+
+@dataclass(frozen=True)
+class Page:
+    url: str
+    title: str
+    text: str | None  # None when the page was only listed, or could not be read as text.
+
+
+@dataclass(frozen=True)
+class SeatReply:
+    data: dict
+    model: str  # The one in the settings.
+    served_model: str  # The one that answered.
+    pages: tuple[Page, ...]
+    usage: dict
+    cost_usd: Decimal
+
+
+class SeatError(Exception):
+    """A call that brought no usable answer. It carries a short code and never the provider's own
+    text, and it may still have cost money. ``again`` says whether another try could help."""
+
+    def __init__(self, code: str, again: bool, cost_usd: Decimal = Decimal(0)):
+        super().__init__(code)
+        self.code, self.again, self.cost_usd = code, again, cost_usd
+
+
+class Seat(Protocol):
+    config: SeatConfig
+
+    def ask(self, request: SeatRequest) -> SeatReply: ...
+
+
+class ScriptedSeat:
+    """Made-up answers that cost nothing. ``answers`` returns an answer's data, or a whole
+    ``SeatReply`` when a test needs pages or a cost."""
+
+    def __init__(self, answers: Callable[[SeatRequest], dict | SeatReply], config=None):
+        nothing = dict.fromkeys(("input", "output", "cache_read", "cache_write", "search"),
+                                Decimal(0))
+        self.config = config or SeatConfig("scripted", "scripted", "scripted", "high", nothing)
+        self.requests: list[SeatRequest] = []
+        self._answers = answers
+
+    @property
+    def calls(self) -> int:
+        return len(self.requests)
+
+    def ask(self, request):
+        self.requests.append(request)
+        answer = self._answers(request)
+        if isinstance(answer, SeatReply):
+            return answer
+        return SeatReply(answer, self.config.model, self.config.model, (), {}, Decimal(0))
+
+
+def version_id(config: SeatConfig, prompt_version: str) -> str:
+    """Changes with anything that could change the answers. The model's name stays out of it."""
+    who = "\n".join((config.provider, config.model, config.effort, prompt_version))
+    return f"{prompt_version}-{hashlib.sha256(who.encode()).hexdigest()[:12]}"
+
+
+def reserved_cost(request: SeatRequest, prices: dict[str, Decimal]) -> Decimal:
+    """What to set aside before the call: a full answer, and an allowance for what it reads."""
+    tokens = (request.max_tokens * prices["output"]
+              + INPUT_ALLOWANCE[request.web] * prices["input"]) / 1_000_000
+    return tokens + (MAX_SEARCHES * prices["search"] if request.web else 0)
+
+
+def make_seats(settings: LoopSettings, clients: dict) -> dict[str, Seat]:
+    """A seat for each one in the settings. ``clients`` holds what each provider needs: an SDK
+    client that already has its key, or, in a rehearsal, the function that makes up answers.
+    A seat whose provider has no client is left out, which is the same as "not set up"."""
+    from catalyst_lab.loop.claude_seat import ClaudeSeat  # It needs the names above.
+
+    seats = {}
+    for name, config in settings.seats.items():
+        client = clients.get(config.provider)
+        if config.provider == "claude":
+            if client is not None:
+                seats[name] = ClaudeSeat(config, client)
+        elif config.provider == "scripted":
+            if client is None:
+                raise ValueError(f"Seat {name}: made-up answers are only for a rehearsal")
+            seats[name] = ScriptedSeat(client, config)
+        else:
+            raise ValueError(f"Seat {name}: unknown provider {config.provider!r}")
+    return seats
+
+
+def _check_schema(schema):
+    """Fail where the request is written, not at the provider in the middle of a day."""
+    banned = NOT_IN_A_SCHEMA & schema.keys()
+    if banned:
+        raise ValueError(f"A schema cannot hold {', '.join(sorted(banned))}: check it in code")
+    kinds, fields = schema.get("type"), schema.get("properties", {})
+    if kinds == "object" or isinstance(kinds, list) and "object" in kinds:
+        if schema.get("additionalProperties") is not False:
+            raise ValueError("Every object in a schema needs additionalProperties: false")
+        if not isinstance(schema.get("required"), list):
+            raise ValueError("Every object in a schema needs a required list")
+        unknown = [name for name in schema["required"] if name not in fields]
+        if unknown:
+            raise ValueError(f"A schema requires fields it does not have: {', '.join(unknown)}")
+    inner = [*fields.values(), *schema.get("anyOf", []), *schema.get("allOf", []),
+             *schema.get("$defs", {}).values()]
+    if "items" in schema:
+        inner.append(schema["items"])
+    for part in inner:
+        _check_schema(part)
