@@ -91,7 +91,8 @@ REVIEW_DAYS = (28, 56, 84)
 REVIEW_LIMITS = (2.96, 2.10, 1.71)  # Standard deviations above the average shuffled score.
 SHUFFLES = 5000
 JUMPINESS_GROUPS, SIZE_GROUPS = 3, 2
-GRADED_SHARE = 0.9
+GRADED_SHARE = 0.9  # Of the mornings a review covers. Until then it waits.
+HOLDING_MIN_DAYS = 7  # Builder's choice: graded days before "gain not holding" can be said.
 ROUND_DAYS = 84
 MAX_ROUNDS = 2
 BACKGROUND_DAYS = 28
@@ -100,6 +101,7 @@ GROW_MIN_IDEAS = 20
 # --- Lessons (section 6) ----------------------------------------------------------------------
 LESSON_DAYS = 28
 MAX_LESSONS = 5
+QUOTED_WORDS = 6  # Builder's choice: this many of a lesson's words in a row count as a quote.
 
 # --- The judges' mistake test (section 7) -----------------------------------------------------
 PRACTICE_PAIRS = 24
@@ -108,5 +110,6 @@ PRACTICE_FALSE_ALARMS = 5
 
 # --- The owner and the ten-day test (sections 8, 10 and 16) -----------------------------------
 ASK_DAYS = 14
+ASK_AGAIN_DAYS = 28  # Builder's choice: how long a clear "no" stands before the same question.
 CLEAN_DAYS = 10
 CLEAN_UNTOUCHED = 9

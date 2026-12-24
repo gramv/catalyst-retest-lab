@@ -159,10 +159,51 @@ class Followed:
 | `LOOP_PACKET`, `LOOP_VERDICT`, `LOOP_DECISION`, `LOOP_WAIT_MET`, `LOOP_FOLLOWED` | `loop:idea:<id>:packet`, `judge:<seat>`, `decision`, `wait-met`, `followed` |
 | `LOOP_LIMIT` | `loop:D:limit:<2 or 3>` |
 | `LOOP_LESSON`, `LOOP_LESSON_END` | `loop:lesson:<id>`, `loop:lesson:<id>:end` |
-| `LOOP_PRACTICE`, `LOOP_PRACTICE_ANSWER` | `loop:practice:<n>`, `loop:practice:<n>:<a or b>:<seat>` |
-| `LOOP_ROUND`, `LOOP_REVIEW` | `loop:round:<experiment>:<n>`, `loop:review:<experiment>:<n>:<28, 56 or 84>` |
+| `LOOP_PRACTICE`, `LOOP_PRACTICE_ANSWER` | `loop:practice:<n>`, `loop:practice:<n>:<a or b>:<seat>:<version>` |
+| `LOOP_SEAT` | `loop:seat:<seat>:<n>` |
+| `LOOP_ROUND`, `LOOP_REVIEW` | `loop:round:<experiment>:<arm>:<round>`, `loop:review:<experiment>:<arm>:<round>:<28, 56 or 84>` |
 | `LOOP_UNLOCKS`, `LOOP_RECHECK` | `loop:unlocks:D`, `loop:D:recheck` |
 | `LOOP_PAUSE`, `LOOP_ASK`, `LOOP_ANSWER` | `loop:pause:<scope>:<n>`, `loop:ask:<ask_id>`, `loop:ask:<ask_id>:answer` |
+
+### What the records hold
+
+Every module that writes or reads a record uses these fields. Prices and dollars are text, so that nothing is rounded.
+
+| Kind | Fields |
+|---|---|
+| `LOOP_START` | `start_cash`, `rehearsal: bool` |
+| `LOOP_FACTS` | the morning sheet (Task 2) |
+| `LOOP_NEWS` | `items: [{"what", "coins", "when", "url"}]`, `dropped: int` |
+| `LOOP_VALUE` | `value`, `cash`, `steady`, `ideas` (what each part holds, in dollars), `steady_gain`, `ideas_gain`, `prices: {coin: text}`; the account at the morning run |
+| `LOOP_PRICES` | `prices: {coin: text or null}` at 08:00 New York, for all 33 coins, read once that hour's candle is finished |
+| `LOOP_FORECAST` | `arm`, `version`, `market_view`, `cash_better`, `what_changed`, `forecasts: {coin: {"p7", "p1"}}`, `open_ideas: [{"idea_id", "broken", "condition", "url"}]`, `lessons_shown: [lesson_id]` |
+| `LOOP_GRADE` | `day`, `horizon` (1 or 7), `arm`, and what `grading.grade` returns |
+| `LOOP_STEADY` | `readings`, `targets`, `traded: {coin: dollars}`, `skipped: text or null` |
+| `LOOP_MEMO` | `arm`, `reasons: [text]`, `view`, `no_trade_reason`, `ideas: [{"idea_id", "draft", "problems": [text], "judged": bool, "back_again": idea_id or null}]` |
+| `LOOP_PACKET` | `packet` (Task 9) |
+| `LOOP_VERDICT` | `idea_id`, `seat`, `version`, `answer`, `chance`, `errors`, `missing_evidence`, `questions`, `reasons`, `wait` |
+| `LOOP_DECISION` | `idea_id`, `coin`, `kind`, `result`: `fund`, `wait`, `reject` or `not_judged`, `answers: {seat: answer or null}`, `gates: [{"name", "ok", "reason"}]`, `expected_gain`, `steady_coin: bool` |
+| `LOOP_WAIT_MET` | `idea_id`, `day` (the loop day it was met in), `kind`, `value` |
+| `LOOP_FOLLOWED` | `idea_id`, `coin`, `kind`, `status`, `bought_at`, `bought_price`, `closed_at`, `closed_price`, `result` (null when it does not count) |
+| `LOOP_FILL` | the fields of `Fill`; `part` is `steady` or `ideas`; `reason` is plain English |
+| `LOOP_HOUR` | `hour`, `problems: [text]` |
+| `LOOP_LIMIT` | `level` (2 or 3), `loss`, `at` |
+| `LOOP_LESSON` | the fields of `Lesson`, `renews: lesson_id or null` |
+| `LOOP_LESSON_END` | `lesson_id`, `day`, `result`: `renew` or `drop`, `right`, `graded` |
+| `LOOP_PRACTICE` | `n`, `a` and `b`: each `{"day", "packet", "planted": {"field", "kind"} or null}` |
+| `LOOP_PRACTICE_ANSWER` | `n`, `memo`: `a` or `b`, `seat`, `version`, `answer`, `errors`, `caught: bool or null`, `false_alarm: bool or null` |
+| `LOOP_SEAT` | `seat`, `version`, `n`, `how`: `first` or `yes`, `day` |
+| `LOOP_ROUND` | `experiment`: `scanner` or `lessons`, `arm`, `against: arm or null`, `round` (1 or 2), `first_day`, `groups` |
+| `LOOP_REVIEW` | `experiment`, `arm`, `round`, `review_day`, `day`, and what `judge_scanner` or `judge_lessons` returns; `result` is final here (`PASS`, `FAIL`, `NOT_YET`) |
+| `LOOP_PAUSE` | `scope`: `steady`, `ideas` or `type:<kind>`, `reason`, `n` |
+| `LOOP_ASK` | `ask_id`, `what`, `detail: dict`, `question` (plain English), `expires` |
+| `LOOP_ANSWER` | `ask_id`, `yes: bool` |
+| `LOOP_MISSED` | `step`, `reason` |
+| `LOOP_DONE` | `day`, `started_by`: `timer` or `person`, `missed: [step]`, `complete: bool` |
+
+A **version** is `version_id(seat settings, PROMPTS[seat])`: one per seat, for everything that seat is told. A new model, effort or instruction makes a new one.
+
+An **arm** is one of the scanners that forecast every morning: `plain-<n>` or `lessons-<n>`, where `n` counts the scanner's approved versions. The plain one is official until the owner says yes to the one with lessons.
 
 ---
 
@@ -399,7 +440,7 @@ def test_two_identical_scanners_are_not_yet(): ...                 # sd is zero:
 
 **Interfaces:**
 - Consumes: `Desk`, `SeatRequest`, facts sheet, `lessons.shown(...)` text lines (Task 8), open ideas.
-- Produces: `NEWS_PROMPT_VERSION`, `FORECAST_PROMPT_VERSION`; `ask_news(day, facts, desk) -> dict` with `items: [{"what", "coins", "when", "url"}]` and `pages`; `ask_forecast(day, arm, facts, news, lesson_lines, open_ideas, desk) -> dict` with `market_view`, `cash_better: bool`, `what_changed`, `forecasts: {coin: {"p7": float, "p1": float}}`, `open_ideas: [{"idea_id", "broken": bool, "condition", "url"}]`, `lessons_shown`; `check_forecast(data, open_ideas, news) -> list[str]`.
+- Produces: `ask_news(day, facts, desk) -> dict` (the fields of `LOOP_NEWS`); `ask_forecast(day, arm: str, facts, news: dict | None, lesson_lines: list[str], open_ideas: list[dict], desk) -> dict` (`market_view`, `cash_better`, `what_changed`, `forecasts`, `open_ideas`); `check_forecast(data, open_ideas, news) -> list[str]`; `BadAnswer(problems)`, raised when the second answer is still wrong. `open_ideas` holds `{"idea_id", "coin", "view", "breaks_if": [text], "bought_at", "bought_price", "exit_price", "target", "ends"}`. Calls are named `<day>:news` and `<day>:forecast:<arm>`. Without news the forecast is made from the facts alone, and the prompt says so.
 - Both arms send the same text except for the lessons block. No web access for forecasts. A news item whose address was not among the opened or returned pages is dropped and counted. The prompt follows §4: market first, then what changed and who must act, then every coin, then open ideas; it says that 50% is a normal answer.
 
 - [ ] **Step 1: Failing tests**
@@ -420,7 +461,7 @@ def test_web_text_is_marked_as_data(): ...    # news appears only inside the JSO
 **Files:** Create `loop/lessons.py`. Test: `tests/test_loop_lessons.py`
 
 **Interfaces:**
-- Produces: `FEATURES = ("vol90", "dvol30", "high20", "ret7", "ret28", "ret90", "reading")`; `Lesson(lesson_id, feature, part: "top"|"bottom", says: "beat"|"lag", why, day, ends)`; `ask_review(day, week, desk) -> list[Lesson]` where `week` holds last week's grades, rejected ideas and their results, and the biggest moves missed; `accept(proposed, active) -> list[Lesson]` (free places only, five at most, no repeat of an active feature and part); `lesson_day_right(lesson, facts, grade) -> bool | None` (more than half of that third of the coins were on the predicted side over 7 days); `close(lesson, days: list[bool | None]) -> "renew" | "drop"` (renew only if right on more than half of its graded days); `shown(lessons, scores) -> list[str]`, each line written by code and ending "Not proven."
+- Produces: `FEATURES = ("vol90", "dvol30", "high20", "ret7", "ret28", "ret90", "reading")`; `Lesson(lesson_id, feature, part: "top"|"bottom", says: "beat"|"lag", why, day, ends)`; `to_record(lesson) -> dict`, `from_record(dict) -> Lesson`; `ask_review(day, week: dict, active, desk) -> list[Lesson]` (call `<day>:weekly`; an unusable lesson is left out, never repaired) where `week` holds last week's grades, rejected ideas and their results, and the biggest moves missed; lessons start the day after the review and get the ids `L-<day>-<number>`; `accept(proposed, active) -> list[Lesson]` (free places only, five at most, no repeat of an active feature and part); `lesson_day_right(lesson, facts, grade) -> bool | None` (more than half of that third of the coins were on the predicted side over 7 days); `close(days: list[bool | None]) -> dict` with `result` (`renew` only if right on more than half of its graded days, else `drop`), `right` and `graded`; `renewed(lesson, day) -> Lesson` (a new id and 28 new days); `shown(lessons, days_so_far: dict[str, list[bool | None]]) -> list[str]`, one line per lesson, written by code, starting with its id and ending "Not proven."; `moves(grade: dict) -> dict[str, float | None]` from a `LOOP_GRADE`.
 
 - [ ] **Step 1: Failing tests**
 
@@ -441,9 +482,9 @@ def test_a_lesson_ends_after_28_days(): ...
 
 **Interfaces:**
 - Consumes: Tasks 1, 2, 4, 7; lesson lines from Task 8 for the leak check.
-- Produces, `memo.py`: `memo_reasons(day, facts, waits_met: list[str], carried: list[str]) -> list[str]`; `ask_memo(day, facts, news, reasons, forecast, back_again: list[dict], desk) -> dict` (web allowed) with `view`, `no_trade_reason`, `ideas` (0 to 3); `check_draft(draft, facts, pages) -> list[str]`; `render(text, figures) -> str`; `to_idea(day, draft) -> Idea`. An incomplete draft goes back once with its problems listed; if still incomplete it is stored with `judged: false`.
+- Produces, `memo.py`: `memo_reasons(day, facts, waits_met: list[str], carried: list[str]) -> list[str]`; `ask_memo(day, facts, news, reasons, forecast, back_again: list[dict], lesson_lines: list[str], open_coins: list[str], desk) -> dict` (web allowed, call `<day>:memo`) with `view`, `no_trade_reason` and `ideas` as in `LOOP_MEMO`; `check_draft(draft, facts, pages) -> list[str]`; `render(text, figures) -> str`; `to_idea(day, draft) -> Idea`. The answer goes back once with all its problems (`ask_checked`); an idea that is still incomplete is stored with `judged: false`. `back_again` holds earlier ideas whose judge named a price or date that has now been met: `{"idea_id", "draft", "waits": [{"kind", "value"}]}`. At most one idea per coin in a memo.
 - A draft has: `coin`, `kind`, `view`, `why_wrong`, `expected`, `contrary` (`claim`, `url` or `fact`), `breaks_if` (1 to 4 conditions), `entry_max`, `exit_price`, `target`, `hold_days`, `round_trip_cost`, `event_plan` (a plan per outcome, or null), `chance`, and `figures: [{"id", "label", "value", "fact" | "url"}]`. Prose refers to figures as `[[id]]`; `render` fills them in. A figure with a `fact` path must equal the sheet.
-- Produces, `judging.py`: `PACKET_FIELDS` (the approved list; no author, `chance`, lessons or past results); `packet(idea, facts) -> dict`; `quotes_a_lesson(packet, lesson_lines) -> bool` (a lesson id or any six words in a row); `ask_judge(seat, idea, packet, desk, web: bool) -> Verdict`; `answer(verdict) -> str` (a "yes" to a fixed question turns any answer into `reject`); `ERROR_KINDS = ("wrong_figure", "wrong_date", "missing_cost", "broken_limit", "missing_contrary", "other")`; `wait_met(wait, hours, now) -> bool`.
+- Produces, `judging.py`: `PACKET_FIELDS` (the approved list; no author, `chance`, lessons or past results); `packet(idea, facts) -> dict`; `quotes_a_lesson(packet, lesson_lines) -> bool` (a lesson id or any six words in a row); `ask_judge(seat, day, call, packet, desk, *, web: bool, priority: str) -> Verdict` (calls `<idea_id>:<seat>` and `practice:<n>:<a or b>:<seat>`; a verdict that is still not usable after the second answer raises `BadAnswer` from `scan.py`); `answer(verdict) -> str` (a "yes" to a fixed question turns any answer into `reject`); `ERROR_KINDS = ("wrong_figure", "wrong_date", "missing_cost", "broken_limit", "missing_contrary", "other")` and `ERROR_FIELDS`, the names a judge may report; `result(verdicts: dict[str, Verdict | None]) -> str` (`reject` if any judge rejects, else `wait` if any waits, else `fund` if both fund, else `not_judged`); `wait_met(wait, decided_at, hours, now) -> bool`.
 
 - [ ] **Step 1: Failing tests**
 
@@ -472,7 +513,7 @@ def test_wait_is_met_by_price_or_date_within_seven_days_only(): ...
 
 **Interfaces:**
 - Consumes: `memo.check_draft`, `judging.packet`, `ask_judge`, `Desk`.
-- Produces: `PLANTS = ("wrong_figure", "wrong_date", "missing_cost", "broken_limit", "missing_contrary")`; `plant(draft, kind, seed) -> tuple[dict, dict]` (the changed draft and `{"field", "kind"}`); `write_pair(n, day_a, day_b, sheets, desk) -> dict` (the `writer` seat writes a memo per day; code checks every figure; one is planted; order is random from the seed); `next_days(used, saved) -> tuple[date, date] | None`; `caught(answer, planted) -> bool`; `false_alarm(answer) -> bool`; `standing(answers) -> dict` with `pairs`, `catches`, `false_alarms`, `result` one of `PASS`, `FAIL`, `GOING`.
+- Produces: `PLANTS = ("wrong_figure", "wrong_date", "missing_cost", "broken_limit", "missing_contrary")`; `plant(draft, kind, seed) -> tuple[dict, dict]` (the changed draft and `{"field", "kind"}`); `write_pair(n, day_a, day_b, sheets: dict[date, dict], today, desk) -> dict` (the fields of `LOOP_PRACTICE`; the `writer` seat writes one memo per day, calls `practice:<n>:<a or b>:write`; code checks every figure; one is planted; order is random from the seed; kinds of error take turns); `next_days(used, saved) -> tuple[date, date] | None`; `next_pair(answers, seat, version, written: int) -> int | None` (the first pair this judge has not finished; a judge that joins late starts at pair 1; None once it has a result); `caught(errors, planted) -> bool`; `false_alarm(errors) -> bool`; `standing(answers, seat, version) -> dict` with `pairs`, `catches`, `false_alarms`, `result` one of `PASS`, `FAIL`, `GOING`.
 
 - [ ] **Step 1: Failing tests**
 
@@ -493,11 +534,15 @@ def test_the_answer_key_never_reaches_the_judge(): ...
 **Files:** Create `loop/reviews.py`. Test: `tests/test_loop_reviews.py`
 
 **Interfaces:**
-- Consumes: Tasks 1, 3, 6, 8 and 10 through records in the store.
-- Produces: `Arm(name, version, lessons: bool, role: "official"|"challenger"|"background")`; `arms(store, day) -> list[Arm]`; `start_rounds(store, day)` (first round starts on the first of ten clean days; the lessons round starts on the first morning with an active lesson, not before that); `due_reviews(store, day) -> list[tuple[str, int, int]]`; `run_review(store, day, experiment, round_no, review_day) -> dict`; `open_asks(store, now) -> list[dict]`; `ask(store, what, detail, now) -> str`; `record_answer(store, ask_id, yes, now) -> bool`; `approved(store, what, detail) -> bool`; `pauses(store, now) -> dict[str, str]`; `add_pause(store, scope, reason, now)`; `is_grown(store) -> bool`.
-- What can be asked: `grow`, `restart_steady`, `restart_ideas`, `restart_type`, `lessons_take_over`, `new_version`. `record_answer` is called only by `page.py`; a test asserts that by scanning imports and calls.
-- Results follow the table in §7. `grow` is asked only after a scanner `PASS` and at least 20 counted ideas with an average above zero. After `lessons_take_over`, the old official arm becomes `background` for 28 days, and `not_holding(store, day) -> bool` is true when it scores higher than the new one over those days.
-- A new version, whether it replaces a failed scanner or comes from a new model in settings, starts two new arms, with and without lessons, both at day zero.
+- Consumes: Tasks 1, 3, 6, 8 and 10 through records in the store. Everything here is worked out from the records each time; nothing is remembered between calls.
+- Versions: `note_versions(store, versions: dict[str, str], day, now)` (the first version a seat ever has is recorded as `first`, because setting up a seat is the owner's own act; any other one opens a request, and is recorded as `yes` once that request is approved); `version_approved(store, seat, version) -> bool` (only the seat's latest recorded version; this is what `Desk` gets).
+- Arms: `Arm(name, version, lessons: bool, role: "official"|"challenger"|"background")`; `arms(store, day) -> list[Arm]`, official first. The arm with lessons starts on the first morning with an active lesson, and stops when the lessons experiment fails. After a yes to `lessons_take_over` it is official and the plain one is `background` for 28 days. An unapproved scanner version means no arms at all, which the page shows in red. `lessons_on(store) -> bool`: false once the lessons experiment has failed for this scanner version, so no weekly review is bought.
+- Rounds and reviews: `first_clean_day(store) -> date | None` (first day of the earliest ten days in a row whose `LOOP_DONE` is `complete`, at least nine of them started by the timer); `start_rounds(store, day, now)`; `due_reviews(store, day) -> list[dict]`; `run_review(store, due, day, now) -> dict`. A round counts from the first clean day for the first scanner version (from the arm's own first morning, if that is later) and from the arm's first morning for later ones. A review on day 28, 56 or 84 uses mornings 1 to 21, 49 or 77. If fewer than 90% of that number are graded it waits, and each day of waiting adds one morning to what it may use. After a pass or a fail there are no more reviews in that experiment. `NOT_YET` on day 84 starts round 2 on the day of that review, with new groups; `NOT_YET` on day 84 of round 2 is a `FAIL`.
+- After the arm with lessons takes over, the scanner experiment starts again for it, from that day.
+- Requests: `ask(store, what, detail, question, now) -> str` (returns the open one if the same thing is already asked; asks again only when the last one expired, or 28 days after a clear no; ids are `<what>[:<target>]:<n>`); `open_asks(store, now) -> list[dict]`; `record_answer(store, ask_id, yes, now) -> bool`; `approved(store, what, detail) -> bool`; `raise_asks(store, day, now)`, which opens whatever is due. What can be asked: `grow`, `restart_steady`, `restart_ideas`, `restart_type`, `lessons_take_over`, `new_version`. `record_answer` is called only by `page.py`; a test asserts that by scanning imports and calls.
+- Pauses: `add_pause(store, scope, reason, now)` (nothing if that scope is already paused); `pauses(store) -> dict[str, str]` (scope to reason, until a yes to its restart; also `scanner` while the official scanner's experiment has failed); `restarted_at(store, scope) -> datetime | None`, from when its count starts again; `money_problem(store, kind) -> str | None`, why an idea of this type gets no money.
+- `judges_passed(store, versions) -> bool`: both judges' current versions have a practice result of `PASS`.
+- Results follow the table in §7. `grow` is asked only after a `PASS` of the official scanner, with at least 20 counted ideas whose average is above zero, no pause on ideas, and not grown already. `is_grown(store) -> bool`. `not_holding(store, day) -> bool`: over the background days that are graded for both, at least seven, the old scanner's average score is higher.
 
 - [ ] **Step 1: Failing tests**
 
@@ -532,7 +577,7 @@ def test_a_replacement_starts_with_and_without_lessons_at_day_zero(): ...
 - [ ] **Step 1: Failing tests** (`MemoryStore`, `FakeMarket`, `ScriptedSeat`, fake clock)
 
 ```python
-def test_a_full_quiet_day(): ...                 # every step done; two forecasts of 33; no fills except steady
+def test_a_full_quiet_day(): ...                 # every step done; one forecast of 33, two once there is a lesson; no fills except steady
 def test_stopping_at_every_point_loses_and_repeats_nothing():
     # run one Monday with an idea; then again, raising after the k-th write for every k, restarting each time;
     # the final records equal the uninterrupted run (ignoring times) and the AI was paid the same number of times

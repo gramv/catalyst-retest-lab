@@ -13,7 +13,7 @@ import pytest
 from catalyst_lab import localdb
 from catalyst_lab.authorization import RiskRepository
 from catalyst_lab.loop import desk as desk_module
-from catalyst_lab.loop.desk import Blocked, Desk, every_version
+from catalyst_lab.loop.desk import Blocked, Desk, ask_checked, every_version
 from catalyst_lab.loop.rules import AI_DAY_USD, AI_MONTH_USD, AI_TRIES, AI_TRY_GAP_MINUTES
 from catalyst_lab.loop.seats import (
     Page,
@@ -206,6 +206,38 @@ def test_a_page_with_characters_the_ledger_cannot_hold_does_not_lose_the_answer(
     reply = bench.ask(odd, day=day, call=f"{day}:news")
     assert reply.data == {"n": ["ab", "c?"]}
     assert reply.pages == (Page("https://a.test", "A", "xy"),)
+
+
+# --- An answer our own code finds wrong ----------------------------------------------------------
+
+
+def wrong(reply):
+    return [] if reply.data["n"] == 7 else [f"n is {reply.data['n']}, not 7"]
+
+
+def test_a_wrong_answer_goes_back_once_with_its_problems_and_a_restart_pays_for_neither():
+    bench = Bench()
+    bench.next = [answer(data={"n": 1}), answer(data={"n": 7})]
+    reply, problems = ask_checked(bench.desk, DAY, request_for(), "memo", wrong)
+    assert (reply.data, problems, bench.calls) == ({"n": 7}, [], 2)
+    first, second = bench.seat.requests
+    assert second.call == f"{first.call}:again" and second.prompt.startswith(first.prompt)
+    assert "n is 1, not 7" in second.prompt and second.schema == first.schema
+    reply, _ = ask_checked(bench.fresh_desk(), DAY, request_for(), "memo", wrong)
+    assert reply.data == {"n": 7} and bench.calls == 2
+
+
+def test_an_answer_that_stays_wrong_is_returned_with_its_problems_and_never_asked_a_third_time():
+    bench = Bench()
+    bench.next = [answer(data={"n": 1}), answer(data={"n": 2})]
+    reply, problems = ask_checked(bench.desk, DAY, request_for(), "memo", wrong)
+    assert (reply.data, problems, bench.calls) == ({"n": 2}, ["n is 2, not 7"], 2)
+
+
+def test_a_right_answer_is_not_sent_back():
+    bench = Bench()
+    assert ask_checked(bench.desk, DAY, request_for(), "memo", wrong)[1] == []
+    assert bench.calls == 1
 
 
 # --- Spending ----------------------------------------------------------------------------------

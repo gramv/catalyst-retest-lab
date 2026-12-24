@@ -6,7 +6,7 @@ threads or processes share the limits, because the check and the ``start`` are o
 """
 
 from collections.abc import Callable
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from datetime import date, datetime, timedelta
 from decimal import Decimal
 
@@ -23,6 +23,7 @@ from catalyst_lab.loop.seats import (
     SeatError,
     SeatReply,
     SeatRequest,
+    data_block,
     reserved_cost,
     version_id,
 )
@@ -107,6 +108,22 @@ class Desk:
     def spent_month(self, day: date) -> Decimal:
         """In the calendar month of this day."""
         return _spent(self._store.all(KIND), day)[1]
+
+
+def ask_checked(desk: Desk, day: date, request: SeatRequest, priority: str,
+                check: Callable[[SeatReply], list[str]]) -> tuple[SeatReply, list[str]]:
+    """An answer, and what ``check`` still finds wrong with it. A wrong answer goes back once,
+    with its problems listed. ``check`` must be repeatable: after a crash it runs again."""
+    reply = desk.ask(day, request, priority)
+    problems = check(reply)
+    if not problems:
+        return reply, []
+    again = replace(request, call=f"{request.call}:again", prompt="\n\n".join((
+        request.prompt, "You answered this before. Our code found the problems below. Answer "
+        "again in full, with every problem fixed.",
+        data_block({"your_answer": reply.data, "problems": problems}))))
+    reply = desk.ask(day, again, priority)
+    return reply, check(reply)
 
 
 def _key(call, number, part):
