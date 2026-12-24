@@ -42,7 +42,7 @@ The spec leaves these open or silent. They are choices, not tested results.
 
 | Topic | Decision |
 |---|---|
-| Price at an hour | The open of the Coinbase one-hour candle that starts at that hour. No candle, no price |
+| Price at an hour | The open of the Coinbase one-hour candle that starts at that hour. No candle, no price. Only the morning sheet then takes the last trade of the hour before: at 07:05 a coin with few trades often has none since 07:00, and without a price no idea in it could be checked |
 | Simulated account | Starts at 100,000 dollars. All sizes are shares of it |
 | Spread per side, by 30-day median dollar volume | 100M and up 0.05%, 10M and up 0.10%, 1M and up 0.20%, below or unknown 0.35% |
 | Steady part | Trades a coin only when its target and holding differ by at least 0.5% of the account |

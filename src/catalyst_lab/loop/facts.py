@@ -10,7 +10,7 @@ from datetime import UTC, date, datetime, timedelta
 from statistics import median, stdev
 
 from catalyst_lab.loop.book import side_cost
-from catalyst_lab.loop.days import hour_floor, new_york_date
+from catalyst_lab.loop.days import HOUR, hour_floor, new_york_date
 from catalyst_lab.loop.market import Market
 from catalyst_lab.loop.rules import (
     AHEAD_DAYS,
@@ -43,7 +43,7 @@ def build_facts(day: date, now: datetime, market: Market, unlocks: UnlockBook,
     for coin in COINS:
         bars = market.daily(coin, last_day, HISTORY_DAYS)
         closes = {bar.day: bar.close for bar in bars}
-        price = market.hour_open(coin, hour_floor(now))
+        price = _last_price(market, coin, now)
         numbers = {"price": None if price is None else _plain(price),
                    **_numbers(bars, closes, last_day)}
         missing += [f"{name}:{coin}" for name, value in numbers.items() if value is None]
@@ -146,6 +146,16 @@ def _releases(day, now, calendar):
 
 def _round(value):
     return round(float(value), DIGITS)
+
+
+def _last_price(market, coin, now):
+    """The price at this hour. A coin with few trades often has none yet a few minutes into the
+    hour. Then it is the last trade of the hour before."""
+    hour = hour_floor(now)
+    price = market.hour_open(coin, hour)
+    if price is None and (before := market.hours(coin, hour - HOUR, hour)):
+        price = before[-1].close
+    return price
 
 
 def _plain(price):

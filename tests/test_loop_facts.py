@@ -725,9 +725,22 @@ def test_a_late_run_in_the_new_york_evening_uses_the_day_that_has_ended_by_then(
     assert made["coins"]["SOL"]["close"] == str(market.daily("SOL", TODAY, 1)[0].close)
 
 
-def test_a_coin_with_no_candle_this_hour_has_no_price_and_the_rest_do():
+def test_a_coin_that_has_not_traded_yet_this_hour_has_its_last_price():
+    """At 07:05 a coin with few trades often has none since 07:00."""
+    market = some_coins()
+    hour = NOW.replace(minute=0)
+    [before] = market.hours("SOL", hour - HOUR, hour)
+    assert sheet(market)["coins"]["SOL"]["price"] == str(market.hour_open("SOL", hour))
+    market.drop_hour("SOL", hour)
+    made = sheet(market)
+    assert made["coins"]["SOL"]["price"] == str(before.close)
+    assert "price:SOL" not in made["missing"]
+
+
+def test_a_coin_with_no_trade_since_an_hour_ago_has_no_price_and_the_rest_do():
     market = FakeMarket(Clock(NOW))
-    market.drop_hour("YFI", NOW.replace(minute=0))
+    for hour in (NOW.replace(minute=0), NOW.replace(minute=0) - HOUR):
+        market.drop_hour("YFI", hour)
     made = sheet(market)
     assert made["coins"]["YFI"]["price"] is None and "price:YFI" in made["missing"]
     assert made["coins"]["YFI"]["close"] is not None
