@@ -1,0 +1,645 @@
+"""The hourly work, the steady part's daily trade and the account (design sections 8, 12, 13, 16).
+
+Everything is worked out from the records and from prices, every time. All prices are read first.
+Then one transaction writes whatever the hour or the trade leads to, together with its own record.
+So a crash loses all of it or nothing, and a second call finds the record and changes nothing.
+``MarketDown`` passes through, before anything was written.
+
+A coin trades only at the price at the start of the hour, or at its idea's own exit or target. To
+value a holding, and for nothing else, its last close in the past 24 hours will do.
+"""
+
+from collections import defaultdict
+from dataclasses import asdict, dataclass
+from datetime import date, datetime, timedelta
+from decimal import Decimal
+from statistics import fmean
+
+from catalyst_lab.loop.book import PARTS, Book, side_cost
+from catalyst_lab.loop.days import (
+    HOUR,
+    NEW_YORK,
+    hour_floor,
+    loop_day,
+    new_york_date,
+    run_time,
+)
+from catalyst_lab.loop.follow import follow
+from catalyst_lab.loop.gates import (
+    JUDGES,
+    GateInputs,
+    check_gates,
+    expected_gain,
+    idea_dollars,
+)
+from catalyst_lab.loop.judging import answer, render, wait_met
+from catalyst_lab.loop.market import Market
+from catalyst_lab.loop.memo import to_idea
+from catalyst_lab.loop.model import Fill, Followed, HourBar, Idea, Verdict
+from catalyst_lab.loop.protect import day_loss, learning_loss, losing_type, steady_fall
+from catalyst_lab.loop.reviews import (
+    add_pause,
+    arms,
+    is_grown,
+    judges_passed,
+    money_problem,
+    pauses,
+    restarted_at,
+)
+from catalyst_lab.loop.rules import (
+    DAY_CLOSE_IDEAS,
+    DAY_STOP_BUYING,
+    IDEA_TYPES,
+    LEARNING_STOP,
+    STEADY_COINS,
+    STEADY_STOP,
+    UNLOCK_WINDOW_DAYS,
+    WAIT_DAYS,
+)
+from catalyst_lab.loop.steady import targets, trades
+from catalyst_lab.loop.unlocks import UnlockBook
+
+DAY = timedelta(days=1)  # 24 hours: every time here is UTC.
+ZERO = Decimal(0)
+# The levels of LOOP_LIMIT, 2 and 3, each with the loss that sets it off.
+LIMITS = {round(share * 100): share for share in (DAY_STOP_BUYING, DAY_CLOSE_IDEAS)}
+
+
+# --- The account ----------------------------------------------------------------------------------
+
+
+def to_record(fill: Fill) -> dict:
+    """The fields of ``LOOP_FILL``. Amounts are text, with every digit."""
+    return {name: _text(value) if isinstance(value, Decimal) else value
+            for name, value in asdict(fill).items()}
+
+
+def from_record(record: dict) -> Fill:
+    return Fill(record["fill_id"], record["part"], record["coin"], record["side"],
+                Decimal(record["qty"]), Decimal(record["price"]), Decimal(record["cost"]),
+                datetime.fromisoformat(record["at"]), record["idea_id"], record["reason"])
+
+
+def book(store) -> Book:
+    """The simulated account after every recorded fill. ``store`` may be an open transaction."""
+    return Book.from_fills(Decimal(store.get("loop:start")["start_cash"]),
+                           map(from_record, store.all("LOOP_FILL")))
+
+
+def account(store, market: Market, now: datetime) -> dict:
+    """The fields of ``LOOP_VALUE``, for the caller to record. ``prices`` holds the coins that the
+    account owns. An amount that needs a coin without any price in 24 hours is None."""
+    owned, hour = book(store), hour_floor(now)
+    prices = _Prices(market, dict.fromkeys(_coins(owned), hour), hour)
+    return {"value": _text(owned.value(prices.worth)), "cash": _text(owned.cash),
+            **{part: _text(_dollars(owned.held(part), prices.worth)) for part in PARTS},
+            **_gains(owned, prices),
+            "prices": {coin: _text(price) for coin, price in prices.worth.items()}}
+
+
+def open_trades(store) -> list[dict]:
+    """The open ideas as the news session and the scanners read them."""
+    opened, decided, out = book(store).open_ideas(), _decided(store), []
+    for idea_id, bought in opened.items():
+        idea = decided[idea_id].idea
+        figures = idea.draft["figures"]
+        out.append({
+            "idea_id": idea_id, "coin": idea.coin, "view": render(idea.draft["view"], figures),
+            "breaks_if": [render(text, figures) for text in idea.draft["breaks_if"]],
+            "bought_at": bought.at.isoformat(), "bought_price": _text(bought.price),
+            "exit_price": _text(idea.exit_price), "target": _text(idea.target),
+            "ends": new_york_date(_time_up(bought, idea)).isoformat()})
+    return out
+
+
+def _coins(owned: Book) -> list[str]:
+    return [coin for part in PARTS for coin in owned.held(part)]
+
+
+def _dollars(held, prices):
+    if any(coin not in prices for coin in held):
+        return None
+    return sum((qty * prices[coin] for coin, qty in held.items()), ZERO)
+
+
+def _gains(owned, prices):
+    """What each part made since the very start, sold or not, after costs."""
+    return {f"{part}_gain": _text(owned.gain(part, prices.worth, None)) for part in PARTS}
+
+
+def _time_up(bought, idea) -> datetime:
+    return bought.at + idea.hold_days * DAY
+
+
+# --- What is read before the first write ----------------------------------------------------------
+
+
+class _Prices:
+    """Each coin's finished candles from its start on, and at least the last 24 hours. The running
+    hour comes last, with its open repeated as its high, low and close. A coin that was not read
+    has none: only an idea decided since then can ask for it, and nothing is due for it yet."""
+
+    def __init__(self, market: Market, starts: dict[str, datetime], hour: datetime):
+        self.hour, self.bars = hour, defaultdict(list)
+        for coin, start in starts.items():
+            self.bars[coin] = list(market.hours(coin, min(start, hour - DAY), hour))
+            price = market.hour_open(coin, hour)
+            if price is not None:
+                self.bars[coin].append(HourBar(hour, price, price, price, price))
+        self.worth = {coin: bars[-1].close for coin, bars in self.bars.items()
+                      if bars and bars[-1].start >= hour - DAY}
+
+    def now(self, coin: str) -> Decimal | None:
+        """The price to trade at, or None when the coin has no candle this hour."""
+        bars = self.bars[coin]
+        return bars[-1].open if bars and bars[-1].start == self.hour else None
+
+
+@dataclass(frozen=True)
+class _Decided:
+    idea: Idea
+    decision: dict  # Its LOOP_DECISION.
+    back_again: bool  # Brought back after a "wait".
+
+    @property
+    def at(self) -> datetime:
+        return self.decision["_at"]
+
+
+def _decided(tx) -> dict[str, _Decided]:
+    """Every idea with a decision, by id. An idea with problems is left out: it is recorded, and
+    neither bought nor followed."""
+    written = {entry["idea_id"]: (_day(memo), entry) for memo in tx.all("LOOP_MEMO")
+               for entry in memo["ideas"] if not entry["problems"]}
+    out = {}
+    for decision in tx.all("LOOP_DECISION"):
+        if decision["idea_id"] in written:
+            day, entry = written[decision["idea_id"]]
+            out[decision["idea_id"]] = _Decided(
+                to_idea(day, entry["draft"]), decision, bool(entry["back_again"]))
+    return out
+
+
+# --- The hour -------------------------------------------------------------------------------------
+
+
+def run_hour(store, market: Market, unlocks: UnlockBook, now: datetime) -> dict:
+    """Do the work of the hour that ``now`` falls in, once, and return its ``LOOP_HOUR`` fields.
+
+    An hour that is recorded already is only read back. With Coinbase down nothing is recorded, so
+    the hour is still to be done. The caller waits until the hour's candles are published.
+    """
+    key = f"loop:hour:{_hour_name(hour_floor(now))}"
+    done = store.get(key)
+    if done is None:
+        with store.transaction() as tx:
+            starts = _Hour(tx, unlocks, now).candles_needed()
+        prices = _Prices(market, starts, hour_floor(now))
+        with store.transaction() as tx:
+            if tx.get(key) is None:
+                tx.put("LOOP_HOUR", key, _Hour(tx, unlocks, now).run(prices), now)
+            done = tx.get(key)
+    return _fields(done)
+
+
+class _Hour:
+    """One hour's work, inside one transaction."""
+
+    def __init__(self, tx, unlocks, now):
+        self.tx, self.unlocks, self.now, self.hour = tx, unlocks, now, hour_floor(now)
+        self.book, self.decided = book(tx), _decided(tx)
+        self.sheet = tx.last("LOOP_FACTS")  # Its volumes set the costs.
+        self.hours = tx.all("LOOP_HOUR")
+        # The last hour that was checked. Before the first one: the hour the ledger began in.
+        self.last = datetime.fromisoformat(self.hours[-1]["hour"]) if self.hours \
+            else hour_floor(tx.get("loop:start")["_at"])
+        self.problems = []
+        followed = {record["idea_id"] for record in tx.all("LOOP_FOLLOWED")}
+        met = {record["idea_id"] for record in tx.all("LOOP_WAIT_MET")}
+        self.unfinished = {idea_id: each for idea_id, each in self.decided.items()
+                           if idea_id not in followed}
+        # One day more than a wait lasts, for a late candle. After an outage it is checked once.
+        self.waiting = {idea_id: each for idea_id, each in self.decided.items()
+                        if each.decision["result"] == "wait" and idea_id not in met
+                        and self.last <= each.at + (WAIT_DAYS + 1) * DAY}
+
+    def candles_needed(self) -> dict[str, datetime]:
+        """The coins that matter this hour, each with the first candle to read."""
+        starts = dict.fromkeys(_coins(self.book), self.hour)
+        for coin, start in [
+                *((bought.coin, bought.at) for bought in self.book.open_ideas().values()),
+                *((each.idea.coin, hour_floor(each.at))
+                  for each in (*self.unfinished.values(), *self.waiting.values()))]:
+            starts[coin] = min(start, starts.get(coin, start))
+        return starts
+
+    def run(self, prices: _Prices) -> dict:
+        self.prices = prices
+        missed = round((self.hour - self.last) / HOUR) - 1
+        if missed > 0:
+            self.problems.append(f"The hourly checks did not run for {missed} "
+                                 f"hour{'s' * (missed > 1)} before this one.")
+        self.followed = {idea_id: self._follow(each) for idea_id, each in self.unfinished.items()}
+        self._own_plans()
+        self._unlock_windows()
+        self._broken_conditions()
+        loss_known, limited = self._one_day_limits()
+        self._steady_protection()
+        self._learning_protection()
+        self._losing_types()
+        self._buy(loss_known, limited)
+        self._waits()
+        self._results()
+        return {"hour": self.hour, "problems": list(dict.fromkeys(self.problems)),
+                "value": _text(self.book.value(prices.worth)), **_gains(self.book, prices)}
+
+    # --- Trading --------------------------------------------------------------------------------
+
+    def _open(self):
+        """The open trades with their ideas, as they are at this moment."""
+        return [(bought, self.decided[idea_id].idea)
+                for idea_id, bought in self.book.open_ideas().items()]
+
+    def _sell(self, held: Fill, reason, price=None):
+        """Sell an idea at this hour's price, unless its own plan names another one. Without a
+        price it stays open, and the next hour finds the same reason again."""
+        price = price or self._price_to_sell(held.coin)
+        if price:
+            self._record(self.book.sell("ideas", held.coin, held.qty, price,
+                                        _cost(self.sheet, held.coin), self.hour, held.idea_id,
+                                        reason))
+
+    def _price_to_sell(self, coin):
+        price = self.prices.now(coin)
+        if price is None:
+            self.problems.append(f"{coin} has no price this hour, so its sale has to wait.")
+        return price
+
+    def _record(self, fill):
+        _put_fill(self.tx, fill, self.now)
+
+    # --- Sales ----------------------------------------------------------------------------------
+
+    def _own_plans(self):
+        """The exit, the target and the holding time. A candle that was not checked in time, after
+        an outage or because it came late, no longer gives its own price."""
+        for bought, idea in self._open():
+            time_up = _time_up(bought, idea)
+            hit = next((bar for bar in self.prices.bars[idea.coin]
+                        if bought.at <= bar.start < min(time_up, self.hour)
+                        and (bar.low <= idea.exit_price or bar.high >= idea.target)), None)
+            if hit:
+                is_exit = hit.low <= idea.exit_price  # The exit counts before the target.
+                reason = f"The price reached the exit price, {_text(idea.exit_price)}." \
+                    if is_exit else f"The price reached the target, {_text(idea.target)}."
+                if hit.start == self.last == self.hour - HOUR:
+                    self._sell(bought, reason, min(hit.open, idea.exit_price) if is_exit
+                               else idea.target)
+                else:
+                    self._sell(bought, f"{reason} That hour was not checked in time, so it was "
+                                       "sold at the first price after it.")
+            elif self.hour >= time_up:
+                self._sell(bought, f"Its longest holding time, {idea.hold_days} "
+                                   f"day{'s' * (idea.hold_days > 1)}, is over.")
+
+    def _unlock_windows(self):
+        """Sell when the days before a large unlock have begun. What is not known sells nothing."""
+        for bought, idea in self._open():
+            if self.unlocks.status(idea.coin) in ("unknown", "stale"):
+                self.problems.append(
+                    f"The unlock schedule of {idea.coin} is unknown or out of date. A new unlock "
+                    "could be missed while the trade is open.")
+            unlock = self.unlocks.next_large(idea.coin, bought.at.date())
+            if unlock and self.hour.date() >= unlock.day - UNLOCK_WINDOW_DAYS * DAY:
+                self._sell(bought, f"A large unlock is due on {unlock.day}, and the "
+                                   f"{UNLOCK_WINDOW_DAYS} days before it have begun.")
+
+    def _broken_conditions(self):
+        """Sell what the official scanner called broken, normally this morning. An earlier morning
+        still counts while its sale had to wait for a price or for the system to come back. A
+        forecast from after the start of this hour cannot sell at a price from before it."""
+        forecasts = self.tx.all("LOOP_FORECAST") if self.book.open_ideas() else []
+        for bought, _ in self._open():
+            told = next((idea for forecast in forecasts for idea in forecast["open_ideas"]
+                         if idea["idea_id"] == bought.idea_id and idea["broken"]
+                         and bought.at < forecast["_at"] <= self.hour
+                         and self._is_official(forecast)), None)
+            if told:
+                self._sell(bought, "Closed early, because a written condition has happened: "
+                                   f"{told['condition']}")
+
+    def _is_official(self, forecast):
+        return [arm.name for arm in arms(self.tx, _day(forecast))[:1]] == [forecast["arm"]]
+
+    # --- Limits and pauses ----------------------------------------------------------------------
+
+    def _one_day_limits(self) -> tuple[bool, bool]:
+        """Compare the account with the latest morning whose value is known. A limit belongs to
+        that morning, so it ends when a newer morning has a value. Returns whether the loss is
+        known, and whether a limit is on."""
+        value = self.book.value(self.prices.worth)
+        if value is None:
+            unpriced = [coin for coin in _coins(self.book) if coin not in self.prices.worth]
+            self.problems.append(
+                f"There was no price for {', '.join(dict.fromkeys(unpriced))} in the last 24 "
+                "hours, so the account cannot be valued.")
+        morning = next((record for record in reversed(self.tx.all("LOOP_VALUE"))
+                        if record["value"] is not None), None)
+        if morning is None:
+            return False, False
+        keys = {level: f"loop:{_day(morning)}:limit:{level}" for level in LIMITS}
+        if value is not None:
+            loss = day_loss(Decimal(morning["value"]), value)
+            for level, share in LIMITS.items():
+                if loss >= share:
+                    self.tx.put("LOOP_LIMIT", keys[level],
+                                {"level": level, "loss": loss, "at": self.hour}, self.now)
+        if self.tx.get(keys[max(LIMITS)]):
+            for bought, _ in self._open():
+                self._sell(bought, f"The account lost {DAY_CLOSE_IDEAS:.0%} or more since the "
+                                   "morning run, so every idea is closed.")
+        return value is not None, any(self.tx.get(key) for key in keys.values())
+
+    def _count(self, scope, field) -> list[tuple[Decimal, Decimal]]:
+        """What one count of losses covers: the gain and the value of the account, hour by hour.
+        It begins with the last hour before the owner's restart, or with the very start. An hour in
+        which either was unknown is left out."""
+        restarted = restarted_at(self.tx, scope)
+        points = [(ZERO, self.book.start_cash)]
+        for record in self.hours:
+            if None in (record[field], record["value"]):
+                continue
+            point = (Decimal(record[field]), Decimal(record["value"]))
+            before = restarted is not None and record["_at"] <= restarted
+            points = [point] if before else [*points, point]
+        return points
+
+    def _steady_protection(self):
+        gain = self.book.gain("steady", self.prices.worth, None)
+        if gain is not None:
+            points = self._count("steady", "steady_gain")
+            start, (best, value) = points[0][0], max(points, key=lambda point: point[0])
+            fall = steady_fall([best - start, gain - start], value)
+            if fall >= STEADY_STOP:
+                add_pause(self.tx, "steady", f"It fell {fall:.1%} of the account from its best "
+                                             "point.", self.now)
+        paused = pauses(self.tx).get("steady")
+        for coin, qty in self.book.held("steady").items() if paused else ():
+            price = self._price_to_sell(coin)
+            if price:  # Its id differs from the morning trade's, which can be on the same day.
+                self._record(self.book.sell(
+                    "steady", coin, qty, price, _cost(self.sheet, coin), self.hour, None,
+                    f"The steady part is paused. {paused}",
+                    fill_id=f"{_hour_name(self.hour)}:steady:{coin}"))
+
+    def _learning_protection(self):
+        gain = self.book.gain("ideas", self.prices.worth, None)
+        if gain is not None:
+            start, value = self._count("ideas", "ideas_gain")[0]
+            loss = learning_loss(gain - start, value)
+            if loss >= LEARNING_STOP:
+                add_pause(self.tx, "ideas", f"The ideas lost {loss:.1%} of the account since they "
+                                            "began or were last restarted.", self.now)
+
+    def _losing_types(self):
+        """An idea that was brought back has a result already, from its first decision."""
+        back_again = {idea_id for idea_id, each in self.decided.items() if each.back_again}
+        counted = [record for record in self.tx.all("LOOP_FOLLOWED")
+                   if record["result"] is not None and record["idea_id"] not in back_again]
+        for kind in IDEA_TYPES:
+            restarted = restarted_at(self.tx, f"type:{kind}")
+            own = [record for record in counted if record["kind"] == kind
+                   and (restarted is None or record["_at"] > restarted)]
+            if not own or self.hours and own[-1]["_at"] < self.hours[-1]["_at"]:
+                continue  # Nothing new since the last hour, so the answer is the same.
+            results = [record["result"] for record in own]
+            if losing_type(results, f"type:{kind}"):
+                add_pause(self.tx, f"type:{kind}",
+                          f"Its {len(results)} finished ideas lost {-fmean(results):.2f} for "
+                          "every 1.00 at risk on average, after costs. That is more than bad luck "
+                          "explains.", self.now)
+
+    # --- New ideas ------------------------------------------------------------------------------
+
+    def _buy(self, loss_known, limited):
+        """Buy the approved ideas whose first price worth paying is this hour's, the best first.
+        An idea that cannot be bought then gets no money later, so that every trade is the one its
+        result is worked out from."""
+        bought = {fill.idea_id for fill in self.book.fills}
+        ready = [each for idea_id, each in self.unfinished.items() if idea_id not in bought
+                 and each.decision["result"] == "fund" and self._is_due(each)]
+        if not loss_known:
+            if any(map(_may_pass, ready)):
+                self.problems.append("Today's loss cannot be worked out, so no idea is bought.")
+            return
+        if not ready:
+            return
+        value = self.book.value(self.prices.worth)
+        versions = {record["seat"]: record["version"] for record in self.tx.all("LOOP_SEAT")}
+        tested, grown = judges_passed(self.tx, versions), is_grown(self.tx)
+        verdicts = {each.idea.idea_id: _verdicts(self.tx, each.idea.idea_id) for each in ready}
+
+        def gain(each):
+            chance = min((verdict.chance for verdict in verdicts[each.idea.idea_id].values()),
+                         default=0)
+            return expected_gain(chance, self.prices.now(each.idea.coin), each.idea.target,
+                                 each.idea.exit_price)
+
+        for each in sorted(ready, key=gain, reverse=True):
+            idea = each.idea
+            price, cost = self.prices.now(idea.coin), _cost(self.sheet, idea.coin)
+            gates = check_gates(idea, GateInputs(
+                now=self.hour, price=price, facts=self.sheet, verdicts=verdicts[idea.idea_id],
+                judges_passed=tested, paused=money_problem(self.tx, idea.kind), day_limit=limited,
+                open_coins=frozenset(self.book.held("ideas"))))
+            stopped = [gate for gate in gates if not gate.ok]
+            if stopped:
+                self._say_what_changed(each, stopped)
+                continue
+            dollars = idea_dollars(value, price, idea.exit_price, cost, grown)
+            if not _affordable(self.book, dollars, cost):
+                self.problems.append(_no_cash(idea.coin))
+                continue
+            self._record(self.book.buy("ideas", idea.coin, dollars, price, cost, self.hour,
+                                       idea.idea_id, "Both judges said fund, and every check "
+                                       "passed."))
+
+    def _is_due(self, each) -> bool:
+        """Is this the hour to buy it? If it has no price, or if the hour to buy it went by
+        unchecked, the owner is told."""
+        coin, found = each.idea.coin, self.followed[each.idea.idea_id]
+        due = found.bought_at
+        if _may_pass(each):
+            if due and self.last < due < self.hour:
+                self.problems.append(
+                    f"{coin} could have been bought at {due.astimezone(NEW_YORK):%H:%M} New York "
+                    "time, but that hour was not checked. It gets no paper money.")
+            if found.status == "NOT_YET" and each.at < self.hour and not self.prices.now(coin):
+                self.problems.append(f"{coin} was approved and is not bought. There is no price "
+                                     "for this hour.")
+        return due == self.hour
+
+    def _say_what_changed(self, each, stopped):
+        """The decision's own gates tell why most ideas get no money. Only a new reason is news."""
+        if not _closed_gates(each).intersection(gate.name for gate in stopped):
+            self.problems.append(f"{each.idea.coin} was approved and is not bought. "
+                                 + " ".join(gate.reason for gate in stopped))
+
+    # --- What became of every idea --------------------------------------------------------------
+
+    def _follow(self, each) -> Followed:
+        """By its own plan, at the costs of its own morning, so that the result never changes."""
+        sheet = self.tx.get(f"loop:{each.idea.day}:facts")
+        return follow(each.idea, each.at, self.prices.bars[each.idea.coin],
+                      _cost(sheet, each.idea.coin), self.hour)
+
+    def _waits(self):
+        """What the judges were waiting for, once all of it has come true."""
+        for idea_id, each in self.waiting.items():
+            waits = [verdict.wait for verdict in _verdicts(self.tx, idea_id).values()
+                     if answer(verdict) == "wait"]
+            if waits and all(wait_met(wait, each.at, self.prices.bars[each.idea.coin], self.hour)
+                             for wait in waits):
+                # The candle that met it ended now: at 07:00 it still belongs to the day before.
+                self.tx.put("LOOP_WAIT_MET", f"loop:idea:{idea_id}:wait-met", {
+                    "idea_id": idea_id, "day": loop_day(self.hour - HOUR), "waits": waits},
+                    self.now)
+
+    def _results(self):
+        for idea_id, found in self.followed.items():
+            each = self.unfinished[idea_id]
+            if found.status in ("NOT_YET", "OPEN"):
+                continue
+            expired = run_time(loop_day(each.at) + DAY)
+            if found.status == "NEVER_BOUGHT" and self.hour <= expired:
+                continue  # The candle of its last hour can still come late.
+            self.tx.put("LOOP_FOLLOWED", f"loop:idea:{idea_id}:followed", {
+                "idea_id": idea_id, "coin": each.idea.coin, "kind": each.idea.kind,
+                "status": found.status, "bought_at": found.bought_at,
+                "bought_price": _text(found.bought_price), "closed_at": found.closed_at,
+                "closed_price": _text(found.closed_price), "result": found.result}, self.now)
+
+
+def _closed_gates(each) -> set[str]:
+    """The gates that already stopped this idea when it was decided."""
+    return {gate["name"] for gate in each.decision["gates"] if not gate["ok"]}
+
+
+def _may_pass(each) -> bool:
+    """Did nothing but the price stop this idea when it was decided, and with it what the trade
+    could gain? Both can come right in a later hour."""
+    return _closed_gates(each) <= {"price", "worth_it"}
+
+
+def _verdicts(tx, idea_id) -> dict[str, Verdict]:
+    records = {seat: tx.get(f"loop:idea:{idea_id}:judge:{seat}") for seat in JUDGES}
+    return {seat: Verdict(
+        seat=seat, answer=record["answer"], chance=record["chance"],
+        errors=tuple(record["errors"]), missing_evidence=record["missing_evidence"],
+        questions=record["questions"], reasons=record["reasons"], wait=record["wait"])
+        for seat, record in records.items() if record}
+
+
+# --- The steady part ------------------------------------------------------------------------------
+
+
+def trade_steady(store, market: Market, day: date, now: datetime) -> dict:
+    """Bring the steady part to the sizes that the sheet of ``day`` asks for, once per day, and
+    return the ``LOOP_STEADY`` fields. It trades at the start of the hour that ``now`` falls in, so
+    the caller waits until that hour's candles are published: a coin without a price is left alone
+    for the whole day. ``skipped`` says what was not traded and why."""
+    key, hour = f"loop:{day}:steady", hour_floor(now)
+    done = store.get(key)
+    if done is None:
+        prices = _Prices(market, dict.fromkeys((*STEADY_COINS, *_coins(book(store))), hour), hour)
+        with store.transaction() as tx:
+            if tx.get(key) is None:
+                tx.put("LOOP_STEADY", key, _steady_trades(tx, prices, day, now), now)
+            done = tx.get(key)
+    return _fields(done)
+
+
+def _steady_trades(tx, prices, day, now) -> dict:
+    sheet, owned = tx.get(f"loop:{day}:facts"), book(tx)
+    if sheet is None:
+        raise ValueError(f"There is no morning sheet for {day}")
+    readings = {coin: sheet["coins"][coin]["reading"] for coin in STEADY_COINS}
+    goal, traded = targets(readings), {}
+    skipped = _left_alone(tx, owned, prices, goal)
+    able = {coin: share for coin, share in goal.items() if coin not in skipped}
+    held = owned.held("steady")
+    wanted = trades(able, {coin: held.get(coin, ZERO) * prices.now(coin) for coin in able},
+                    owned.value(prices.worth)) if able else {}
+    for coin, dollars in sorted(wanted.items(), key=lambda item: item[1]):  # Sales come first.
+        price, cost = prices.now(coin), _cost(sheet, coin)
+        about = (prices.hour, None, f"The trend reading of {coin} is {readings[coin]:.0%}, so the "
+                 f"steady part holds {goal[coin]:.1%} of the account in it.")
+        fill_id = f"{day}:steady:{coin}"
+        if dollars < 0:  # With a target of zero, all of it. A quotient could round to more.
+            qty = -dollars / price if goal[coin] else held[coin]
+            fill = owned.sell("steady", coin, qty, price, cost, *about, fill_id=fill_id)
+        elif _affordable(owned, dollars, cost):
+            fill = owned.buy("steady", coin, dollars, price, cost, *about, fill_id=fill_id)
+        else:
+            skipped[coin] = _no_cash(coin)
+            continue
+        _put_fill(tx, fill, now)
+        traded[coin] = _text(dollars)
+    return {"readings": readings,
+            "targets": {coin: _text(share) for coin, share in goal.items()}, "traded": traded,
+            "skipped": " ".join(dict.fromkeys(skipped.values())) or None}
+
+
+def _left_alone(tx, owned, prices, goal) -> dict[str, str]:
+    """The steady coins that cannot be traded now, each with the reason."""
+    paused = pauses(tx).get("steady")
+    if paused:
+        return dict.fromkeys(goal, f"The steady part is paused. {paused}")
+    if owned.value(prices.worth) is None:
+        return dict.fromkeys(goal, "The account cannot be valued, because a coin it holds had no "
+                                   "price in the last 24 hours.")
+    reasons = {}
+    for coin, share in goal.items():
+        if share is None:
+            reasons[coin] = f"{coin} has no trend reading this morning, so it was left alone."
+        elif prices.now(coin) is None:
+            reasons[coin] = f"{coin} has no price this hour, so it was left alone."
+    return reasons
+
+
+# --- Small helpers --------------------------------------------------------------------------------
+
+
+def _put_fill(tx, fill, now):
+    tx.put("LOOP_FILL", f"loop:fill:{fill.fill_id}", to_record(fill), now)
+
+
+def _affordable(owned, dollars, cost) -> bool:
+    return 0 < dollars * (1 + cost) <= owned.cash
+
+
+def _no_cash(coin):
+    return f"There was not enough cash to buy {coin}."
+
+
+def _cost(sheet: dict | None, coin) -> Decimal:
+    """The cost of one trade by the coin's volume on this sheet. Unknown: the highest."""
+    return side_cost(sheet["coins"][coin]["dvol30"] if sheet else None)
+
+
+def _hour_name(hour: datetime) -> str:
+    return f"{hour:%Y-%m-%dT%H}"
+
+
+def _day(record: dict) -> date:
+    """The loop day in a record's key, ``loop:<day>:...``."""
+    return date.fromisoformat(record["_key"].split(":")[1])
+
+
+def _fields(record: dict) -> dict:
+    return {name: value for name, value in record.items() if not name.startswith("_")}
+
+
+def _text(amount: Decimal | None) -> str | None:
+    """Every digit, and never "1.2E-7"."""
+    return None if amount is None else format(amount, "f")

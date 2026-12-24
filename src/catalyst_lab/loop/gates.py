@@ -117,7 +117,7 @@ def _price_problem(idea, price):
 def _worth_problem(idea, inputs, coin):
     chances = [inputs.verdicts[seat].chance for seat in JUDGES if seat in inputs.verdicts]
     if len(chances) < len(JUDGES) or inputs.price is None:
-        return "It cannot be worked out without both judges' chances and a price."
+        return "The expected gain cannot be worked out without both judges' chances and a price."
     if not all(0 <= chance <= 1 for chance in chances):
         return "A judge's chance of success is not between 0 and 1."
     gain = expected_gain(min(chances), inputs.price, idea.target, idea.exit_price)
