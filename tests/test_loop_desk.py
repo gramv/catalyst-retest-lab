@@ -4,6 +4,7 @@ import json
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
+from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal as D
 from itertools import count
@@ -11,6 +12,7 @@ from itertools import count
 import pytest
 
 from catalyst_lab import localdb
+from catalyst_lab.audit import credential_findings
 from catalyst_lab.authorization import RiskRepository
 from catalyst_lab.loop import desk as desk_module
 from catalyst_lab.loop.desk import Blocked, Desk, ask_checked, every_version
@@ -96,6 +98,7 @@ class Bench:
         with pytest.raises(Blocked) as caught:
             self.ask(**changes)
         assert self.calls == before  # A blocked call is never made.
+        self.last = caught.value.last
         return caught.value.code
 
     def spend(self, dollars, day=DAY):
@@ -198,6 +201,18 @@ def test_the_whole_answer_is_kept():
     assert text["pages"][0] == {"url": "https://a.test", "title": "A", "text": "words"}
 
 
+def test_web_text_that_looks_like_a_key_cannot_stop_the_audit_copies():
+    """A page may show a made-up key in an example. The hourly copy of the ledger refuses any text
+    that looks like one, and every later copy would meet it again."""
+    shown = "Authorization: " + "Bearer " + "eyJhbGciOiJIUzI1NiJ9" * 2
+    bench = Bench()
+    reply = bench.ask(answer(data={"why": f"They write {shown} there."}, pages=(
+        Page("https://a.test", "How to call us", f"Send {shown} each time."),)))
+    assert credential_findings(json.dumps(bench.store.all("LOOP_AI_TEXT"), default=str)) == []
+    assert reply.data == {"why": "They write Authorization: [looks like a key] there."}
+    assert reply.pages[0].text == "Send Authorization: [looks like a key] each time."
+
+
 def test_a_page_with_characters_the_ledger_cannot_hold_does_not_lose_the_answer(any_store):
     bench = Bench(any_store)
     day = date(next(YEARS), 1, 5)
@@ -206,6 +221,19 @@ def test_a_page_with_characters_the_ledger_cannot_hold_does_not_lose_the_answer(
     reply = bench.ask(odd, day=day, call=f"{day}:news")
     assert reply.data == {"n": ["ab", "c?"]}
     assert reply.pages == (Page("https://a.test", "A", "xy"),)
+
+
+@pytest.mark.parametrize("effort, tokens", [("high", 48_000), ("xhigh", 64_000), ("max", 64_000)])
+def test_a_seat_that_thinks_longer_gets_more_room_for_it(effort, tokens):
+    """The provider's advice for these two. A long answer would else be cut off, and paid again."""
+    bench = Bench()
+    bench.seat = ScriptedSeat(lambda _: answer(), replace(CONFIG, effort=effort))
+    bench.desk = bench.fresh_desk()
+    bench.ask(max_tokens=48_000)
+    [asked], [start] = bench.seat.requests, [r for r in bench.store.all("LOOP_AI")
+                                             if "reserved_usd" in r]
+    assert asked.max_tokens == tokens
+    assert D(start["reserved_usd"]) == reserved_cost(asked, PRICES)
 
 
 # --- An answer our own code finds wrong ----------------------------------------------------------
@@ -398,6 +426,7 @@ def test_three_tries_five_minutes_apart():
             assert bench.blocked() == "TRY_LATER"
             bench.clock.move(seconds=1)
     assert bench.blocked() == "NO_TRIES_LEFT"
+    assert bench.last == "OVERLOADED"  # So that the page can say why.
     bench.clock.move(days=1)
     assert bench.blocked() == "NO_TRIES_LEFT" and bench.calls == AI_TRIES
     failed = bench.store.get("loop:ai:2026-12-28:memo:3:failed")
@@ -435,7 +464,16 @@ def test_an_error_that_will_not_go_away_ends_the_tries():
     with pytest.raises(SeatError):
         bench.ask(SeatError("OTHER_MODEL", again=False, cost_usd=D("0.1")))
     bench.clock.move(hours=1)
-    assert bench.blocked() == "NO_TRIES_LEFT"
+    assert bench.blocked() == "NO_TRIES_LEFT" and bench.last == "OTHER_MODEL"
+
+
+def test_a_last_try_that_a_crash_cut_off_has_no_known_reason():
+    bench = Bench()
+    for error in (SeatError("OVERLOADED", again=True),) * (AI_TRIES - 1) + (KeyboardInterrupt(),):
+        with pytest.raises(type(error)):
+            bench.ask(error)
+        bench.clock.move(minutes=AI_TRY_GAP_MINUTES)
+    assert bench.blocked() == "NO_TRIES_LEFT" and bench.last is None
 
 
 # --- Who may be asked --------------------------------------------------------------------------

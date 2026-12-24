@@ -854,6 +854,23 @@ def test_the_sheet_lists_releases():
     assert not release["expired"]
 
 
+def test_the_sheet_lists_every_release_that_an_idea_of_today_can_meet():
+    """Bought by tomorrow morning and held as long as allowed, it can end 29 days from now."""
+    def dates(day):
+        noon = datetime(day.year, day.month, day.day, 17, 0, tzinfo=UTC)
+        ahead = sheet(Closes([]), day=day, now=noon)["calendar"]
+        return [[event["date"] for event in ahead[name]]
+                for name in ("next_14_days", "after_14_days")]
+
+    # CPI on 13 January, 11 February and 10 March, the Fed on 27 January and 17 March.
+    assert dates(date(2026, 12, 23)) == [[], ["2027-01-13"]]
+    assert dates(date(2027, 1, 12)) == [["2027-01-13"], ["2027-01-27"]]
+    assert dates(date(2027, 1, 13)) == [["2027-01-13", "2027-01-27"], ["2027-02-11"]]
+    assert dates(date(2027, 2, 9)) == [["2027-02-11"], ["2027-03-10"]]
+    assert dates(date(2027, 2, 16)) == [[], ["2027-03-10", "2027-03-17"]]
+    assert dates(date(2027, 2, 15)) == [[], ["2027-03-10"]]  # The 17th is 30 days away.
+
+
 def test_an_expired_calendar_is_said_and_missing():
     over = date(2028, 1, 1)
     made = sheet(Closes([]), day=over, now=datetime(2028, 1, 1, 12, 0, tzinfo=UTC))

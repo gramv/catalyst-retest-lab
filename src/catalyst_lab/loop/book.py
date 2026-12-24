@@ -91,6 +91,15 @@ class Book:
         return self._trade(part, coin, "sell", qty, price, qty * price * cost_rate, at, idea_id,
                            reason, fill_id)
 
+    def write_off(self, idea_id, at, reason) -> Fill:
+        """Close an open idea at a price of zero and without a cost: its coin cannot be sold any
+        more. ``sell`` refuses that price, so a price that is missing can never pass for one."""
+        bought = self._open.get(idea_id)
+        if bought is None:
+            raise ValueError(f"{idea_id} is not open")
+        return self._trade("ideas", bought.coin, "sell", bought.qty, ZERO, ZERO, at, idea_id,
+                           reason, None)
+
     def _trade(self, part, coin, side, qty, price, cost, at, idea_id, reason, fill_id):
         """A fill is named after what caused it: ``<idea>:buy``, ``<idea>:sell`` or
         ``<loop day>:steady:<coin>``. A second steady fill in one loop day (a protection sale

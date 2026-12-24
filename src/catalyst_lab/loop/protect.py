@@ -41,7 +41,8 @@ def learning_loss(gain: Decimal, account_at_start: Decimal) -> float:
 def losing_type(results: list[float], seed: str) -> bool:
     """True when a type of idea lost more than bad luck explains: enough counted results, and the
     whole 90% range of their average is below zero. The same results and seed give the same
-    answer."""
+    answer. Asked again after every new idea, it also stops types that would break even: about 1 in
+    6 of them by the 40th idea, and 1 in 4 by the 100th."""
     if len(results) < TYPE_MIN_IDEAS:
         return False
     rng, count = random.Random(seed), len(results)

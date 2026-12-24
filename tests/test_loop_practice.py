@@ -247,6 +247,13 @@ def test_a_wrong_date_is_another_believable_day():
     assert {date.fromisoformat(day).weekday() for day in dates} == {2}  # As the real one.
 
 
+def test_a_wrong_date_is_not_the_day_of_a_later_release_either():
+    sheet = sheet_of()
+    sheet["calendar"]["after_14_days"] = [{**FED, "date": "2027-01-20"}]
+    assert {plant(draft(), "wrong_date", sheet, seed)[0]["event_plan"][0]["date"]
+            for seed in SEEDS} == {"2026-12-30", "2027-01-13"}
+
+
 def test_a_wrong_date_never_lies_before_the_memo():
     sheet = sheet_of(events=({**CPI, "date": "2026-12-28"},))
     entry = draft()

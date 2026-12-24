@@ -69,8 +69,8 @@ def is_active(lesson: Lesson, day: date) -> bool:
 
 REVIEW_SCHEMA = json_object(lessons=list_of(json_object(
     feature={"type": "string", "enum": list(FEATURES)},
-    part={"type": "string", "enum": list(PARTS)}, says={"type": "string", "enum": list(SAYS)},
-    why=TEXT)))
+    part={"type": "string", "enum": list(PARTS)}, why=TEXT,
+    says={"type": "string", "enum": list(SAYS)})))
 REVIEW_SYSTEM = f"""\
 You review one week of forecasts for {len(COINS)} crypto coins and decide whether it teaches \
 anything that will still be true next month.
@@ -89,14 +89,16 @@ over the {OUTCOME_DAYS} days after each morning, for {LESSON_DAYS} days from tom
 counts as right when more than half of that third did so. A lesson has these parts.
 - feature: the number that sorts the coins each morning.
 - part: top is the third with the highest numbers, bottom the third with the lowest.
+- why: one short sentence of at most {WHY_LENGTH} characters with the cause that will keep \
+working. What happened last week is not a cause.
 - says: beat or lag.
-- why: one short sentence with the cause that will keep working. What happened last week is not a \
-cause.
 
 The features
 {meanings(FEATURES)}
 
 What to look at
+- How the whole thirds did. The lists below hold only the furthest coins, and those can point the \
+other way than the third they stand in.
 - What the biggest misses have in common that most coins did not, and whether the biggest hits \
 show the opposite.
 - The week's biggest moves, and what the forecasts did not see in them.
@@ -113,6 +115,8 @@ active lesson is about: its own record will decide.
 
 What the data holds
 - scores: how often the forecasts of each morning were right.
+- thirds: on how many of these mornings more than half of a third beat the middle coin over the \
+next {OUTCOME_DAYS} days, and on how many more than half lagged it. This is how a lesson is graded.
 - hits and misses: the forecasts, right and wrong, whose coins ended furthest from the middle \
 coin, for each length of forecast. After the chance stands the side the scanner leaned to, above \
 or below its own middle chance of that day. Each coin is listed once, with the third it stood in \
@@ -173,10 +177,25 @@ def _evidence(week, active) -> dict:
         misses[_length(horizon)] = _biggest(row for row in every if row["right"] == 0)
         if horizon == OUTCOME_DAYS and rows:
             latest = rows[-1]
-    return {"scores": [_score(grade) for grade in grades], "hits": hits, "misses": misses,
+    return {"scores": [_score(grade) for grade in grades], "thirds": _whole_thirds(grades, week),
+            "hits": hits, "misses": misses,
             "biggest_moves": _biggest(latest),
             "ideas": [{name: idea[name] for name in IDEA_FIELDS} for idea in week["ideas"]],
             "active_lessons": shown(active, week["lessons"])}
+
+
+def _whole_thirds(grades, week) -> list[str]:
+    """How a lesson about each third would have done on the week's mornings."""
+    lines, seven = [], [grade for grade in grades if grade["horizon"] == OUTCOME_DAYS]
+    for feature, part in product(FEATURES, PARTS):
+        beat, lag = ([lesson_day_right(Lesson("", feature, part, says, "", date.min, date.max),
+                                       week["facts"][grade["day"]], grade) for grade in seven]
+                     for says in SAYS)
+        graded = len(beat) - beat.count(None)
+        if graded:
+            lines.append(f"{feature} {part}: beat on {beat.count(True)} of {graded} mornings, "
+                         f"lagged on {lag.count(True)}")
+    return lines
 
 
 def _length(horizon):

@@ -5,6 +5,7 @@ web: they see the frozen facts and the news of one earlier session. What an answ
 here before anything is stored.
 """
 
+import re
 from collections.abc import Sequence
 from datetime import date, datetime, timedelta
 
@@ -17,6 +18,7 @@ from catalyst_lab.loop.rules import (
     COINS,
     HIGH_DAYS,
     LOOKBACKS,
+    NEWS_MINUTES,
     OUTCOME_DAYS,
     RETURNS,
     UNLOCK_SHARE,
@@ -27,7 +29,6 @@ from catalyst_lab.loop.rules import (
 from catalyst_lab.loop.seats import (
     ANSWER_TOKENS,
     MAX_SEARCHES,
-    NEWS_MINUTES,
     PROMPTS,
     SeatRequest,
     address,
@@ -90,9 +91,9 @@ COLUMNS = {
     "side_cost": (_percent, "what one buy or one sell costs, fee and spread"),
     "unlock": (_unlock, "the next large release of locked coins to insiders or private investors, "
                "with its size as a share of the coins already unlocked. Large is "
-               f"{UNLOCK_SHARE:.0%} or more. scheduled: a public schedule covers this coin, and if "
-               "no date is given it shows no large release ahead. none_known: checked by hand, "
-               f"none found. stale: the schedule is over {UNLOCK_STALE_DAYS} days old. "
+               f"{UNLOCK_SHARE:.0%} or more. scheduled: a public schedule shows one. none_known: "
+               "the public schedule shows none or, for a coin without one, our check by hand found "
+               f"none. stale: the schedule is over {UNLOCK_STALE_DAYS} days old. "
                "unknown: nobody could tell"),
 }
 
@@ -113,9 +114,9 @@ def coin_table(facts: dict, names=tuple(COLUMNS)) -> dict:
                       for coin, row in facts["coins"].items()]}
 
 
-def _ahead(facts):
+def _ahead(facts, when="next_14_days"):
     return [f"{event['date']} {event['kind']}: {event['label']}"
-            for event in facts["calendar"]["next_14_days"]]
+            for event in facts["calendar"][when]]
 
 
 def facts_data(facts: dict) -> dict:
@@ -127,7 +128,8 @@ def facts_data(facts: dict) -> dict:
         "market": {**{name: _shown("reading", market[name])
                       for name in ("btc_reading", "btc_reading_before", "eth_reading")},
                    "btc_move_1d": _shown("ret1", market["btc_move_1d"])},
-        "calendar": {**facts["calendar"], "next_14_days": _ahead(facts)},
+        "calendar": {**facts["calendar"], **{
+            when: _ahead(facts, when) for when in ("next_14_days", "after_14_days")}},
         "missing": ", ".join(facts["missing"]) or "nothing",
         **coin_table(facts),
     }
@@ -211,7 +213,8 @@ backed by gold, HYPE is Hyperliquid, TRUMP is the Official Trump coin.
 
 Each item
 - what: the fact with its numbers in one or two plain sentences, and who may have to buy or sell \
-because of it if that is known. No opinion about the price.
+because of it if that is known. No opinion about the price. It is cut after {WHAT_LENGTH} \
+characters.
 - coins: the tickers it concerns. An empty list means the whole market.
 - when: the New York date it happened or is due, as YYYY-MM-DD. If the date is only roughly known, \
 say so in a few words.
@@ -306,8 +309,10 @@ none. breaks_if holds the conditions, written when the idea was made, under whic
 gone. broken is true only if one of them has happened and the data shows it. Then condition is \
 that condition copied word for word, and one of two names the proof: url, the address of the news \
 item that shows it, or fact, the number's place in the facts, such as coins.SOL.reading or \
-market.btc_reading. The other is null. In every other case broken is false and all three are null. \
-A lower price or a new doubt does not break an idea: its exit price deals with those.
+market.btc_reading. The other is null. The proof has to be about the idea's own coin, Bitcoin, \
+Ether, the whole market, or a coin that the condition names. In every other case broken is false \
+and all three are null. A lower price or a new doubt does not break an idea: its exit price deals \
+with those.
 
 What good forecasts look like
 - 50% is a normal answer. Most of what separates coins over a week is chance, so most honest \
@@ -342,6 +347,7 @@ market: btc_reading and eth_reading are the trend readings of Bitcoin and Ether,
 btc_reading_before is Bitcoin's reading one day earlier, and btc_move_1d is Bitcoin's last daily \
 change.
 calendar: US inflation releases (CPI) and Federal Reserve decisions (FOMC), in New York dates. \
+after_14_days holds the later ones that a trade opened today can still meet. \
 expired means the calendar needs new dates, so an empty list then proves nothing.
 missing: numbers that could not be worked out. They are unknown in the table. Do not guess them.
 frozen_at: when the facts were saved, in New York time.
@@ -446,19 +452,24 @@ def _answer_problems(row, idea, facts, news):
     if broken and row.get("condition") not in idea["breaks_if"]:
         problems.append(f"condition must be one of the breaks_if conditions of {idea_id}, word "
                         "for word")
-    if broken and _proof(row, facts, news) is None:
+    if broken and _proof(row, idea, facts, news) is None:
         problems.append(f"{idea_id} needs a proof that it is broken: url with the address of a "
                         "news item, or fact with a place in the facts, and the other one null. "
-                        "Without one, broken is false")
+                        f"It has to be about {idea['coin']}, BTC, ETH, the whole market or a coin "
+                        "that the condition names. Without one, broken is false")
     return problems
 
 
-def _proof(row, facts, news) -> dict | None:
-    """The one saved source that an answer names, or None if there is not exactly one."""
+def _proof(row, idea, facts, news) -> dict | None:
+    """The one saved source that an answer names, or None if there is not exactly one. Another
+    coin's numbers or news prove nothing, unless the condition is about that coin."""
     fact, url = row.get("fact"), row.get("url")
+    about = {idea["coin"], "BTC", "ETH", *re.findall(r"\w+", str(row.get("condition")))}
     if url is None and fact_at(facts, fact) is not None:
-        return {"fact": fact, "url": None}
-    known = _sources(news).get(address(url))
+        part, name, *_ = fact.split(".")
+        return {"fact": fact, "url": None} if part != "coins" or name in about else None
+    known = _by_address(item["url"] for item in (news or {}).get("items", [])
+                        if not item["coins"] or about & set(item["coins"])).get(address(url))
     return {"fact": None, "url": known} if known and fact is None else None
 
 
@@ -468,10 +479,6 @@ def _objects(rows) -> bool:
 
 def _is_chance(value) -> bool:
     return type(value) in (int, float) and 0 <= value <= 1  # Never true for NaN.
-
-
-def _sources(news) -> dict[str, str]:
-    return _by_address(item["url"] for item in news["items"]) if news else {}
 
 
 def _as_stored(data, open_ideas, facts, news) -> dict:
@@ -487,7 +494,7 @@ def _as_stored(data, open_ideas, facts, news) -> dict:
             and not _answer_problems(about[0], idea, facts, news)
         ideas.append({"idea_id": idea["idea_id"], "broken": broken,
                       "condition": about[0]["condition"] if broken else None,
-                      **(_proof(about[0], facts, news) if broken
+                      **(_proof(about[0], idea, facts, news) if broken
                          else {"fact": None, "url": None})})
     return {"market_view": cut(data["market_view"], REMARK_LENGTH),
             "cash_better": data["cash_better"],

@@ -1,6 +1,7 @@
 """AI seats: what a seat is, and the Anthropic connection. The network is never used: the
 connection is tested through a fake client, and through the real SDK over a pretend transport."""
 
+import hashlib
 import json
 import traceback
 from decimal import Decimal as D
@@ -11,15 +12,18 @@ import httpx2
 import pytest
 from anthropic.types.beta import BetaMessage
 
+from catalyst_lab.loop import judging, lessons, memo, practice, scan
 from catalyst_lab.loop import seats as seats_module
 from catalyst_lab.loop.claude_seat import MAX_PAGES, MAX_TURNS, PAGE_TEXT, ClaudeSeat
 from catalyst_lab.loop.seats import (
     MAX_SEARCHES,
+    PROMPTS,
     Page,
     ScriptedSeat,
     SeatError,
     SeatReply,
     SeatRequest,
+    address,
     data_block,
     make_seats,
     reserved_cost,
@@ -111,6 +115,15 @@ def test_text_inside_a_data_block_cannot_leave_it():
     assert text.count("<data>") == text.count("</data>") == 1 and text.endswith("</data>")
     inside = text.split("<data>")[1].split("</data>")[0]
     assert json.loads(inside) == {"news": [trick]}
+
+
+@pytest.mark.parametrize("url", [
+    "https://news.test\\@evil.test/a", "https://evil.test\\.news.test/a", "https://news.test\\a",
+    "https://news.test/a\x00b", "https://news.te\tst/a", "https://news.te\nst/a"])
+def test_an_address_that_a_browser_reads_differently_is_not_an_address(url):
+    """A browser takes a backslash for a slash and leaves out tabs and line ends, so the link would
+    lead to another site than the one that is shown beside it."""
+    assert address(url) is None
 
 
 # --- Requests, versions and stand-ins ----------------------------------------------------------
@@ -235,6 +248,13 @@ def test_only_a_web_request_gets_the_web_tools():
     assert set(tools) == {"web_search", "web_fetch"}
     assert tools["web_search"]["max_uses"] == MAX_SEARCHES
     assert tools["web_fetch"]["max_uses"] and tools["web_fetch"]["max_content_tokens"]
+
+
+def test_a_web_answer_does_not_pay_in_full_for_reading_its_pages_again():
+    """The provider reads the whole answer so far after each search. The cache makes that cheap."""
+    for more in ({}, {"other_model_ok": True}):
+        _, client = ask(GOOD, web=True, **more)
+        assert client.sent[0][1]["cache_control"] == {"type": "ephemeral"}
 
 
 def test_another_model_is_offered_only_when_it_is_allowed():
@@ -373,6 +393,32 @@ def test_an_answer_that_keeps_pausing_is_given_up_and_still_paid_for():
     error = refused(*[paused] * MAX_TURNS, web=True)
     assert (error.code, error.again) == ("PAUSED_TOO_OFTEN", True)
     assert error.cost_usd == MAX_TURNS * D("0.006")
+
+
+def test_the_parts_of_an_answer_share_the_tokens_of_one_answer():
+    paused = message(text("Looking."), stop="pause_turn", used=usage(1000, 300))
+    _, client = ask(paused, paused, GOOD, web=True)
+    assert [sent["max_tokens"] for _, sent in client.sent] == [1000, 700, 400]
+
+
+def test_a_paused_answer_goes_on_only_while_one_more_part_fits_in_what_was_set_aside():
+    """Set aside: 0.02 for 1,000 tokens, 2.20 for reading and 0.10 for ten searches."""
+    def paused(read, written=100):
+        return message(text("Looking."), stop="pause_turn", used=usage(read, written))
+
+    # One more part may cost 0.018 for 900 tokens, 0.10 for searches, and as much reading again.
+    fits, too_long = D("2.32") - D("0.12"), 1000
+    reads = int(fits / 2 / PRICES["input"] * 1_000_000)
+    reply, client = ask(paused(reads), GOOD, web=True)
+    assert reply.data == {"n": 7} and len(client.sent) == 2
+    client = FakeClient(paused(reads + too_long), GOOD)
+    with pytest.raises(SeatError) as caught:
+        ClaudeSeat(CONFIG, client).ask(ask_for(web=True))
+    assert (caught.value.code, caught.value.again, len(client.sent)) == (
+        "PAUSED_TOO_OFTEN", True, 1)
+    assert caught.value.cost_usd < reserved_cost(ask_for(web=True), PRICES)
+    # Nor without a token left to write with.
+    assert refused(paused(10, written=1000), web=True).code == "PAUSED_TOO_OFTEN"
 
 
 def test_a_failure_after_a_pause_counts_what_was_already_paid():
@@ -720,3 +766,43 @@ def test_a_call_has_half_an_hour_unless_it_says_otherwise():
 def test_a_mistake_in_our_own_code_is_named_without_its_text():
     error = refused(KeyError(KEY))
     assert (error.code, error.again) == ("UNEXPECTED_KEYERROR", True)
+
+
+# --- The instructions -----------------------------------------------------------------------------
+
+JUDGE = [judging.SYSTEM, judging.WITH_WEB, judging.WITHOUT_WEB, judging.VERDICT_SCHEMA]
+INSTRUCTIONS = {
+    "scanner": [scan.NEWS_SYSTEM, scan.NEWS_SCHEMA, scan.FORECAST_SYSTEM, scan.FORECAST_SCHEMA,
+                memo.SYSTEM, memo.MEMO_SCHEMA, lessons.REVIEW_SYSTEM, lessons.REVIEW_SCHEMA],
+    "judge_lead": JUDGE, "judge_second": JUDGE, "writer": [practice.SYSTEM, memo.DRAFT_SCHEMA]}
+
+
+@pytest.mark.parametrize("seat, version, told", [
+    ("scanner", "SCANNER_V1", "8d1b774ea904"),
+    ("judge_lead", "JUDGE_V1", "883652f0faba"),
+    ("judge_second", "JUDGE_V1", "883652f0faba"),
+    ("writer", "WRITER_V1", "5b51d36292d4")])
+def test_changed_instructions_are_a_new_version(seat, version, told):
+    """Design section 6. If this fails, give the seat a new name in PROMPTS, and put that name and
+    the new number here. Only while no real call was ever made may the old name stay."""
+    text = json.dumps(INSTRUCTIONS[seat])  # In the order that the answer has to have.
+    assert (PROMPTS[seat], hashlib.sha256(text.encode()).hexdigest()[:12]) == (version, told)
+
+
+def lists_in(schema):
+    """The fields of every list of objects in a schema, in order."""
+    if isinstance(schema, dict):
+        if schema.get("type") == "array" and "properties" in schema["items"]:
+            yield list(schema["items"]["properties"])
+        schema = list(schema.values())
+    if isinstance(schema, list):
+        for part in schema:
+            yield from lists_in(part)
+
+
+def test_no_item_of_a_list_ends_in_long_text():
+    """The provider's warning: such a list can stop after its first item."""
+    found = [fields for told in INSTRUCTIONS.values() for part in told for fields in lists_in(part)]
+    assert ["explanation", "field", "kind"] in found and ["plan", "outcome"] in found
+    assert {fields[-1] for fields in found} <= {
+        "url", "p1", "figures", "outcomes", "outcome", "kind", "says"}

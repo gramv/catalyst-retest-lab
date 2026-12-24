@@ -24,7 +24,6 @@ from catalyst_lab.loop.judging import (
 )
 from catalyst_lab.loop.model import Idea
 from catalyst_lab.loop.rules import (
-    AHEAD_DAYS,
     BIG_MOVE,
     BTC_GATE,
     COINS,
@@ -91,11 +90,18 @@ TYPED = re.compile(r"""
     )""", re.VERBOSE | re.IGNORECASE)
 
 # Words that tell a judge how sure the writer is, or that there are lessons.
-TELLS = re.compile(r"""\b(?:
+_NUMBER = r"(?:\d+|one|two|three|four|five|six|seven|eight|nine|ten)"
+TELLS = re.compile(rf"""\b(?:
     lessons?
-    | (?:my|our)\s(?:\S+\s){0,2}(?:chances?|odds|probability|confidence|conviction|forecasts?)
-    | (?:I|we)(?:\sam|\sare|['\u2019]m|['\u2019]re)\s(?:\S+\s){0,2}(?:sure|confident|convinced)
+    | (?:my|our)\s(?:\S+\s){{0,2}}(?:chances?|odds|probability|confidence|conviction|forecasts?)
+    | (?:I|we)(?:\sam|\sare|['\u2019]m|['\u2019]re)\s(?:\S+\s){{0,2}}
+        (?:sure|confident|convinced|certain)
     | (?:high|low|strong)[\s-]conviction
+    | the\swriter
+    | the\s(?:chance|probability|odds)\s(?:is|are)\s        # The chance is about six in ten.
+        (?:(?:about|around|roughly|nearly|only|at\sleast|(?:better|more|less)\sthan)\s)?
+        (?:{_NUMBER}|even|half)
+    | right\s(?:on|in)\s{_NUMBER}\s(?:out\s)?of           # A lesson's record.
     )\b""", re.VERBOSE | re.IGNORECASE)
 
 DRAFT_SCHEMA = json_object(
@@ -104,7 +110,7 @@ DRAFT_SCHEMA = json_object(
     breaks_if=list_of(TEXT), entry_max=TEXT, exit_price=TEXT, target=TEXT,
     hold_days={"type": "integer"}, round_trip_cost={"type": "number"},
     event_plan={"anyOf": [list_of(json_object(event=TEXT, date=TEXT, outcomes=list_of(
-        json_object(outcome=TEXT, plan=TEXT)))), {"type": "null"}]},
+        json_object(plan=TEXT, outcome=TEXT)))), {"type": "null"}]},
     chance=CHANCE,
     figures=list_of(json_object(id=TEXT, label=TEXT, value=TEXT, fact=TEXT_OR_NULL,
                                 url=TEXT_OR_NULL)))
@@ -124,8 +130,9 @@ nearly done), mispriced (cheap against similar coins, with a reason for the gap 
 - contrary: the strongest evidence against the idea. claim says what it is, and fact or url says \
 where it stands. The reader has the sheet too, so if the strongest evidence against the idea is on \
 the sheet, name that.
-- entry_max: the highest price worth paying. Code buys at the first hourly price at or below it, \
-until tomorrow morning, so it has to be within {ENTRY_RANGE:.0%} of this morning's price.
+- entry_max: the highest price worth paying. Code buys at the first hourly price at or below it \
+at which its own checks pass, until tomorrow morning. So it has to be within {ENTRY_RANGE:.0%} of \
+this morning's price. A price at or below exit_price before that ends the idea.
 - exit_price: the price that proves the idea wrong. Code sells there. It is below entry_max and \
 below this morning's price.
 - target: what the coin is worth if the idea is right. Code sells there. It is above entry_max.
@@ -138,9 +145,9 @@ page, whether it has happened. An idea is closed early only for a condition that
 - round_trip_cost: what buying and selling cost together, as a share: twice the coin's side_cost. \
 0.60% on the sheet makes 0.012 here.
 - event_plan: one entry for every dated event from today to the end of the holding time: each \
-release or decision in the calendar, the coin's next large unlock, and any other that you know of. \
-The calendar on the sheet ends {AHEAD_DAYS} days from now, and later releases count too. Give the \
-date as YYYY-MM-DD, and what to do after each way it can turn out, at least two. This is written \
+release or decision in the calendar, under after_14_days too, the coin's next large unlock, and \
+any other that you know of. Give the date as YYYY-MM-DD, and what to do after each way it can turn \
+out, at least two: outcome is the way it turned out, and plan what to do then. This is written \
 now, before anyone knows the result. If an outcome means selling early, put it under breaks_if as \
 well. null when there is no such event.
 - chance: your honest chance, between 0 and 1, that the target is reached before the exit within \
@@ -166,6 +173,9 @@ its unit: "$1.2 billion".
 as a count or a number of days. A percentage, an amount of money, a decimal, a multiple such as 3x \
 or a number of millions needs a figure. In breaks_if and event_plan you may also type a level that \
 you choose yourself, such as "the Bitcoin reading falls below 50%".
+- A number that you worked out yourself, such as how many days of normal trading a sale would \
+take, has no source. Say it in words, such as "about three days of trading", beside the figures it \
+comes from.
 - Call your own prices by name in the text: the exit price, the target.
 - List no figure that the text does not use."""
 
@@ -244,7 +254,8 @@ The table has one line per coin. The column names are the last part of a figure'
 market: btc_reading and eth_reading are the trend readings of Bitcoin and Ether, \
 btc_reading_before is Bitcoin's reading one day earlier, and btc_move_1d is Bitcoin's last daily \
 change.
-calendar: US inflation releases (CPI) and Federal Reserve decisions (FOMC), in New York dates.
+calendar: US inflation releases (CPI) and Federal Reserve decisions (FOMC), in New York dates. \
+after_14_days holds the later ones that the longest trade can still meet.
 missing: numbers that could not be worked out. Do not guess them."""
 
 
@@ -465,7 +476,8 @@ def _tell_problems(where, text):
 def _typed_problems(where, text):
     """Figures typed into the text, where nobody could trace them."""
     return [f'{where} has the number "{found}" typed into the text. Write [[id]] and list it '
-            "under figures" for found in map(str.strip, TYPED.findall(MARK.sub(" ", text)))]
+            "under figures. If you worked it out yourself, say it in words, beside the figures it "
+            "comes from" for found in map(str.strip, TYPED.findall(MARK.sub(" ", text)))]
 
 
 def _condition_problems(draft):
@@ -559,7 +571,8 @@ def _events_ahead(draft, facts, today):
     """The dated events on the sheet that fall inside the holding time."""
     if type(draft.get("hold_days")) is not int or not 1 <= draft["hold_days"] <= MAX_HOLD_DAYS:
         return []
-    events = [(event["date"], event["label"]) for event in facts["calendar"]["next_14_days"]]
+    events = [(event["date"], event["label"]) for name in ("next_14_days", "after_14_days")
+              for event in facts["calendar"][name]]
     if draft.get("coin") in COINS:
         unlock = facts["coins"][draft["coin"]]["unlock"]["next_large"]
         events += [(unlock, f"the large unlock of {draft['coin']}")] if unlock else []

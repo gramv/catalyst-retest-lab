@@ -112,13 +112,14 @@ def put_trade(store, part, coin, side, qty, price, hour, *, rate=RATE, idea_id=N
     return cost
 
 
-def put_hours(store, start, end, skip=(), no_price=(), no_candle=(), **changes):
-    """``no_price`` and ``no_candle`` are the hours in which SOL had none."""
+def put_hours(store, start, end, skip=(), no_price=(), no_candle=(), no_bitcoin=(), **changes):
+    """``no_price`` and ``no_candle`` are the hours in which SOL had none, and ``no_bitcoin`` those
+    in which Bitcoin had no price."""
     while start < end:
         if start not in skip:
             put(store, "LOOP_HOUR", f"hour:{start.isoformat()}",
                 {"hour": start, "problems": [], "waiting": {}, "value": None,
-                 "no_price": ["SOL"] if start in no_price else [],
+                 "no_price": ["SOL"] * (start in no_price) + ["BTC"] * (start in no_bitcoin),
                  "no_candle": ["SOL"] if start in no_candle else [],
                  "steady_gain": None, "ideas_gain": None, **changes}, start + 5 * MINUTE)
         start += HOUR
@@ -422,9 +423,11 @@ def test_a_grade_without_its_forecast_or_prices_is_found(run):
 # --- What became of an idea -------------------------------------------------------------------
 
 
-def followed(candles=(), dropped=(), days=8, *, terms=None, back_again=None, **record):
+def followed(candles=(), dropped=(), days=8, *, terms=None, back_again=None, seen=None,
+             skip=(), no_price=(), no_candle=(), **record):
     """What the second calculation says about one idea in SOL. Every hour is quiet at 100, except
-    for ``candles``: hours after the first one it can be bought in, then open, high, low, close."""
+    for ``candles``: hours after the first one it can be bought in, then open, high, low, close.
+    The result was recorded five minutes after the hour ``seen``."""
     clock = Clock()
     market, store = FakeMarket(clock), started()
     clock.set(SEVEN + days * DAY)
@@ -438,7 +441,10 @@ def followed(candles=(), dropped=(), days=8, *, terms=None, back_again=None, **r
     put(store, "LOOP_FACTS", f"{FIRST + DAY}:facts",
         facts_sheet(FIRST + DAY, coins={"SOL": {"dvol30": 500_000.0}}), SEVEN + DAY + 5 * MINUTE)
     put_memo(store, decision="reject", back_again=back_again, **(terms or {}))
-    put_followed(store, SOL, at=clock.now() - HOUR, **record)
+    put_hours(store, SEVEN, clock.now(), skip=set(map(at, skip)),
+              no_price=set(map(at, no_price)), no_candle=set(map(at, no_candle)))
+    put_followed(store, SOL, at=clock.now() - HOUR if seen is None else at(seen) + 5 * MINUTE,
+                 **record)
     return recheck(store, market, FIRST + days * DAY)
 
 
@@ -555,12 +561,28 @@ def test_an_idea_brought_back_may_go_without_a_result():
     assert len(followed(**without)) == 1
 
 
+def test_a_result_does_not_wait_for_a_candle_that_nobody_could_expect():
+    """Its time was up in an hour without a price, and an hour later that hour had no candle
+    either. So the price of the next hour counted. The candle came after that."""
+    late = dict(candles=[(120, 98, 99, 97, 98), (121, 97, 98, 96, 97)], seen=121,
+                status="TIME_UP", bought=(at(0), "100"), closed=(at(121), "97"),
+                result=(97 * 0.9965 - 100.35) / 8)
+    assert followed(**late, no_price=[120], no_candle=[121]) == []
+    assert followed(**late, skip=[120], no_candle=[121]) == []  # That hour was not checked.
+    for known in (dict(no_price=[120]), dict(no_candle=[121]), dict(skip=[120]), {}):
+        one_line(followed(**late, **known), "ended differently", "09:00 on 2 January 2027 for 98")
+    # An hour earlier the same thing changes nothing, and neither does it a day later.
+    one_line(followed(**late, no_price=[119], no_candle=[120]), "ended differently")
+    one_line(followed(**{**late, "seen": 145}, no_price=[120], no_candle=[121]),
+             "ended differently")
+
+
 # --- Trades -----------------------------------------------------------------------------------
 
 
 def traded(candles=(), dropped=(), skip=(), sale=None, hours=30, qty=25, *, price=100,
            terms=None, before=None, sale_rate=RATE, bought=0, no_price=(), no_candle=(),
-           problems=(), day=FIRST + DAY, decision="fund", **buy):
+           no_bitcoin=(), problems=(), day=FIRST + DAY, decision="fund", **buy):
     """What the second calculation says about one idea in SOL that was bought with money: 2.5% of
     100,000 dollars at 100. All hours are counted from the first one it can be bought in. ``sale``
     is an hour and a price."""
@@ -575,7 +597,8 @@ def traded(candles=(), dropped=(), skip=(), sale=None, hours=30, qty=25, *, pric
     put(store, "LOOP_FACTS", f"{FIRST}:facts", sheet(FIRST), SEVEN + 5 * MINUTE)
     put_memo(store, decision=decision, **(terms or {}))
     put_hours(store, SEVEN, at(hours) + HOUR, skip=set(map(at, skip)), problems=problems,
-              no_price=set(map(at, no_price)), no_candle=set(map(at, no_candle)))
+              no_price=set(map(at, no_price)), no_candle=set(map(at, no_candle)),
+              no_bitcoin=set(map(at, no_bitcoin)))
     if before:
         before(store)
     put_trade(store, "ideas", "SOL", "buy", qty, price, at(bought), idea_id=SOL, **buy)
@@ -706,6 +729,68 @@ def test_a_trade_that_should_have_been_sold_is_found():
     one_line(traded([(3, 100, 101, 91, 95)], sale=(9, 100)), "SOL", "should have been sold")
 
 
+def vanished(since=5, hours=190, sale=None, past=True, **more):
+    """SOL has no price from this hour on. Its last candle is that of the hour before, so it counts
+    as lost 168 hours after that one began. ``past``: are its older candles still there?"""
+    return traded(**{
+        "hours": hours, "terms": {"hold_days": 28}, "day": FIRST + 8 * DAY,
+        "dropped": range(since if past else -2, hours + 1), "no_price": range(since, hours + 1),
+        "no_candle": range(since + 1, hours + 1), "sale": sale, **more})
+
+
+@pytest.mark.parametrize("past", [True, False])
+def test_a_coin_without_a_price_for_seven_days_is_written_off(past):
+    assert vanished(past=past, sale=(172, 0)) == []
+    assert vanished(past=past, hours=171) == []  # An hour before.
+    for wrong in (dict(sale=(171, 0)), dict(sale=(30, 0))):  # Too early.
+        one_line(vanished(past=past, **wrong), "sale of SOL", "counts it as lost", "7 days")
+    one_line(vanished(past=past), "SOL", "should have been counted as lost",
+             "at 13:00 on 4 January 2027")
+
+
+def test_a_write_off_that_came_late_or_brought_money_is_found():
+    one_line(vanished(sale=(175, 0)), "should have been counted as lost at 13:00 on 4 January")
+    one_line(vanished(sale=(172, 90)), "made at 90", "right price is 0")
+    assert any("cost" in line for line in vanished(before=lambda store: put_trade(
+        store, "ideas", "SOL", "sell", 25, 0, at(172), idea_id=SOL, cost=5)))
+    # Nobody knows any more what candles there were when nothing ran, or that came late.
+    assert vanished(past=False, sale=(175, 0)) == []
+
+
+def test_a_coin_that_has_a_price_is_never_written_off():
+    one_line(traded(sale=(25, 0)), "sale of SOL", "counts it as lost")
+    # At the end of its plan the message names the price that was there.
+    one_line(traded([(3, 100, 101, 91, 95)], sale=(4, 0)), "made at 0", "right price is 92")
+
+
+def test_one_price_or_one_candle_starts_the_seven_days_again():
+    priced = dict(no_price=[*range(5, 60), *range(61, 191)])
+    # Or it was traded late in that hour, so its candle is all there is.
+    candle = dict(dropped=[*range(5, 60), *range(61, 231)],
+                  no_candle=[*range(6, 61), *range(62, 231)])
+    for again in (priced, candle, {**candle, "past": False, "dropped": range(-2, 231)}):
+        one_line(vanished(**again, sale=(172, 0)), "sale of SOL", "counts it as lost")
+        later = dict(again, hours=230, no_price=[*again.get("no_price", range(5, 191)),
+                                                 *range(191, 231)])
+        assert vanished(**later, sale=(228, 0), day=FIRST + 10 * DAY) == []
+        one_line(vanished(**later, day=FIRST + 10 * DAY), "counted as lost at 21:00 on 6 January")
+
+
+def test_nothing_is_lost_while_bitcoin_has_no_price():
+    away = dict(no_bitcoin=range(170, 176))
+    assert vanished(**away, sale=(176, 0)) == []
+    one_line(vanished(**away, sale=(172, 0)), "counts it as lost", "Bitcoin")
+    one_line(vanished(**away), "should have been counted as lost at 17:00 on 4 January 2027")
+
+
+def test_a_plan_that_ended_before_is_not_a_loss():
+    one_line(vanished(candles=[(1, 100, 101, 91, 95)], sale=(172, 0)), "should have been sold",
+             "at 11:00 on 28 December 2026")
+    # With no price after its last candle the sale waits, and then the coin is lost.
+    waits = dict(candles=[(4, 100, 101, 91, 95)], skip=[5])
+    assert vanished(**waits, sale=(172, 0)) == []
+
+
 @pytest.mark.parametrize("wrong, word", [
     (dict(price=101, qty=D(2500) / 101), "101"),  # Not that hour's price.
     (dict(cost="10"), "10"),  # Costs are 2,500 x 0.0035 = 8.75.
@@ -822,6 +907,31 @@ def test_a_yes_to_growing_doubles_the_size_for_that_scanner_only():
     # A new version of the scanner has proved nothing yet.
     assert traded(before=lambda store: grown(store, versions=2), qty=25) == []
     assert len(traded(before=lambda store: grown(store, versions=2), qty=50)) == 1
+
+
+def test_growing_belongs_to_the_scanner_in_charge():
+    def yes(store, what, detail, at):
+        ask_id = f"{what}:{detail}"
+        put(store, "LOOP_ASK", f"ask:{ask_id}", {
+            "ask_id": ask_id, "what": what, "detail": detail, "question": "?",
+            "expires": SEVEN + 14 * DAY}, at)
+        put(store, "LOOP_ANSWER", f"ask:{ask_id}:answer", {"ask_id": ask_id, "yes": True}, at)
+
+    def lessons(store, *changes, since=SEVEN - DAY):
+        put(store, "LOOP_SEAT", "seat:scanner:1", {
+            "seat": "scanner", "version": "v1", "n": 1, "how": "yes", "day": FIRST}, SEVEN - DAY)
+        yes(store, "lessons_take_over", {"arm": "lessons-1"}, since)
+        for change in changes:
+            yes(store, "grow", change, SEVEN)
+
+    plain, own = {"scanner": 1}, {"scanner": 1, "arm": "lessons-1"}
+    # The scanner with lessons is in charge since this morning. A yes for the other one is over.
+    assert traded(before=lambda store: lessons(store, plain), qty=25) == []
+    assert len(traded(before=lambda store: lessons(store, plain), qty=50)) == 1
+    assert traded(before=lambda store: lessons(store, own), qty=50) == []
+    # A yes from this morning puts it in charge tomorrow.
+    assert traded(before=lambda store: lessons(store, plain, since=SEVEN), qty=50) == []
+    assert len(traded(before=lambda store: lessons(store, own, since=SEVEN), qty=50)) == 1
 
 
 def test_a_fill_whose_candle_is_gone_now_cannot_be_checked():
@@ -1301,6 +1411,22 @@ def test_an_idea_without_a_decision_or_an_end_was_lost():
     assert judged(store, 10)[0]["nothing_lost"] is False
 
 
+def test_an_idea_that_was_put_off_has_until_the_end_of_the_next_day():
+    def lost(days):
+        store = mornings(days, lesson=False)
+        forget(store, f"{FIRST + 7 * DAY}:memo")
+        put_memo(store, day=FIRST + 7 * DAY)
+        forget(store, f"idea:{later}:decision")
+        put(store, "LOOP_STEP", f"{FIRST + 7 * DAY}:judges",
+            {"step": "judges", "put_off": [later]}, after(8))
+        return judged(store, days)
+
+    later = f"{FIRST + 7 * DAY}-SOL"
+    assert lost(8)[0]["nothing_lost"] is None
+    oks, found = lost(10)
+    assert oks["nothing_lost"] is False and "has no decision" in found["nothing_lost"]["text"]
+
+
 def test_an_incomplete_idea_needs_a_decision_and_nothing_else():
     store = mornings(17, lesson=False)
     forget(store, f"{FIRST}:memo")
@@ -1536,8 +1662,7 @@ def test_the_twelve_days_hold_what_the_records_promise(run):
 class LateCoins:
     """Coins that are first traded at a quarter past, so an hourly check finds no price for them,
     and finished candles that are published at a quarter past. Later both look like any other.
-    They never meet in one hour: at the end of its holding time the loop would then record a result
-    at the price of the hour after, and the separate calculation would rightly object."""
+    Both can happen to one hour of a coin: then nobody knows that it was traded at all."""
 
     late, candles_late = {}, {}  # coin -> the share of its hours
 
@@ -1545,8 +1670,7 @@ class LateCoins:
         return random.Random(f"{coin} {at}").random() < self.late.get(coin, 0)
 
     def has_late_candle(self, coin, at):
-        luck = random.Random(f"candle {coin} {at}").random()
-        return luck < self.candles_late.get(coin, 0) and not self.is_late(coin, at)
+        return random.Random(f"candle {coin} {at}").random() < self.candles_late.get(coin, 0)
 
     def hour_open(self, coin, at):
         if self.is_late(coin, at) and self.clock.now() < at + 15 * MINUTE:
@@ -1611,7 +1735,7 @@ def test_the_engine_and_the_separate_calculation_agree_on_every_day(twelve):
         assert recheck(twelve.store, twelve.market, day) == [], day
 
 
-@pytest.mark.parametrize("seed", [1, 2, 3])
+@pytest.mark.parametrize("seed", [1, 2, 3, 4])
 def test_random_days_of_the_engine_hold_no_difference(seed, monkeypatch):
     """Three ideas every morning with near exits and targets, so that all places are often taken.
     Prices and candles that come late, and outages, all at random."""

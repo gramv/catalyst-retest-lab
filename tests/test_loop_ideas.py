@@ -246,6 +246,13 @@ def test_an_idea_from_a_release_day_stays_blocked_until_its_approval_ends(calend
     assert gates[0]["calendar"].startswith("The idea was written on the day of an inflation")
 
 
+def test_an_idea_from_a_release_day_that_is_judged_a_day_later_is_not_bought_either():
+    sheet = sheet_with(date(2026, 12, 29), calendar={"event_yesterday": True})
+    noon = datetime(2026, 12, 29, 17, 0, tzinfo=UTC)
+    assert blocked(idea(), inputs(sheet, now=noon)) == ["calendar"]
+    assert blocked(idea(day=date(2026, 12, 29)), inputs(sheet, now=noon)) == []
+
+
 def test_bitcoin_and_ether_are_followed_only():
     for coin in COINS:
         sheet = facts_sheet(DAY, coins={coin: {"dvol30": 200e6}})

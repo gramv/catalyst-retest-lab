@@ -1,5 +1,6 @@
 """The owner's page: what it shows, who may see it, and the one place where a yes counts."""
 
+import asyncio
 import base64
 import hashlib
 import json
@@ -132,7 +133,8 @@ class World:
         said = list(answers.values())
         result = result or next((r for r in ("reject", "wait") if r in said),
                                 "fund" if None not in said else "not_judged")
-        self.put("LOOP_DECISION", f"loop:idea:{idea_id}:decision", when or at(TODAY, 8, 55),
+        self.put("LOOP_DECISION", f"loop:idea:{idea_id}:decision",
+                 when or at(date.fromisoformat(idea_id[:10]), 8, 55),
                  idea_id=idea_id, coin=idea_id.rsplit("-", 1)[1], kind="pressure", result=result,
                  answers=answers, expected_gain=0.02, steady_coin=steady_coin,
                  gates=[{"name": name, "ok": ok, "reason": why} for name, ok, why in gates])
@@ -420,6 +422,26 @@ def test_a_form_that_is_too_large_or_strange_is_refused(world):
             400, 401)
 
 
+def test_a_visitor_who_leaves_in_the_middle_of_a_form_causes_no_error(world, caplog):
+    """Anybody can do that without signing in, so it may not fill the log."""
+    sent, parts = [], [{"type": "http.request", "body": b"pass", "more_body": True},
+                       {"type": "http.disconnect"}]
+
+    async def receive():
+        return parts.pop(0)
+
+    async def send(message):
+        sent.append(message)
+
+    scope = {"type": "http", "asgi": {"version": "3.0"}, "http_version": "1.1", "method": "POST",
+             "scheme": "http", "path": "/signin", "raw_path": b"/signin", "query_string": b"",
+             "root_path": "", "headers": [(b"host", b"localhost")], "client": ("127.0.0.1", 1),
+             "server": ("localhost", 80)}
+    asyncio.run(Browser(world.store).app(scope, receive, send))
+    assert sent[0]["status"] == 400
+    assert not [record for record in caplog.records if record.levelname == "ERROR"]
+
+
 def test_every_answer_is_private_and_runs_nothing(world):
     browser = Browser(world.store)
     pages = [browser.http.get("/signin"), browser.http.get("/health"), browser.http.get("/x")]
@@ -586,6 +608,25 @@ def test_a_missed_step_is_red_the_same_day(world, steps):
     assert "1 step was missed today" in seen.red
     assert "News" in seen.red and "The web search gave no answer." in seen.red
     assert "Practice memos" not in seen.red and "1 step was missed" in glance(seen)
+
+
+def test_a_failed_scanner_says_what_replaces_it(world):
+    """Nothing replaces it by itself (design section 7: a replacement is proposed)."""
+    world.facts()
+    world.round(TODAY - 60 * DAY)
+    world.review(TODAY - 4 * DAY, "FAIL", 56)
+    seen = Browser(world.store).signed_in().open()
+    assert "No, but the scanner needs a replacement." in glance(seen)
+    assert "Nothing is waiting" not in seen.text
+    for words in ("The scanner needs a replacement", "LOOP_SEATS_JSON", "The question for your yes "
+                  "then appears here"):
+        assert words in seen.text, words
+    # Once there is another one in the settings, the question about it takes that place.
+    versions = {**VERSIONS, "scanner": "SCANNER_V1-second"}
+    reviews.note_versions(world.store, versions, TODAY, NOW)
+    seen = Browser(world.store, versions=versions).signed_in().open()
+    assert "Yes. 1 question for you." in glance(seen)
+    assert "needs a replacement" not in seen.text
 
 
 def test_a_quiet_day_has_nothing_red(world):
@@ -843,7 +884,8 @@ REASONS = {
     "calendar": ("calendar has run out",),
     "limit": ("lost 2%", "until the next morning run"),
     "limit 3": ("lost 3%", "sold"),
-    "no value": ("loss cannot be worked out", "nothing new is bought"),
+    "no value": ("loss cannot be worked out", "nothing new is bought",
+                 "counts it as lost after 7 days without a price"),
     "no facts": ("no facts for today",),
     "no idea": ("Nothing is mispriced.",),
 }
@@ -958,6 +1000,19 @@ def test_before_todays_forecast_yesterdays_is_named_as_such(world):
     assert world.data()["forecast"]["day"] == TODAY - DAY
     text = Browser(world.store).signed_in().open().text
     assert "Today's forecast is not there" in text and "yesterday" in text
+
+
+def test_a_scanner_that_the_owner_refused_waits_for_the_old_one(world):
+    """The question comes back only after weeks, so nothing on the page may wait for a yes."""
+    versions = {**VERSIONS, "scanner": "SCANNER_V1-second"}
+    reviews.note_versions(world.store, versions, TODAY, NOW - 2 * DAY)
+    (request,) = open_asks(world.store, NOW)
+    reviews.record_answer(world.store, request["ask_id"], False, NOW - DAY)
+    seen = Browser(world.store, versions=versions).signed_in().open()
+    assert "You said no to it on 11 January 2027. There are no forecasts until the old version " \
+        "is back in the settings." in seen.red
+    assert "until you say yes" not in seen.text
+    assert "said no" not in Browser(world.store).signed_in().open().red
 
 
 def test_a_scanner_that_waits_for_a_yes_is_red(world):
@@ -1153,6 +1208,45 @@ def test_few_results_are_called_few(world):
     assert "2 finished ideas" in text and "lost 0.25" in text and "small sample" in text
 
 
+def test_an_idea_that_was_brought_back_is_shown_apart_and_not_counted(world):
+    first, again = TODAY - 6 * DAY, TODAY - 2 * DAY
+    world.memo(first, idea())
+    world.memo(again, idea(back_again=f"{first}-SOL"))
+    for day, result in ((first, -1.0), (again, 2.0)):
+        world.judged(f"{day}-SOL", result="fund")
+        world.followed(f"{day}-SOL", result=result)
+    assert world.data()["results"] == {"count": 1, "average": -1.0}
+    text = Browser(world.store).signed_in().open().text
+    assert "1 finished idea so far" in text and "it lost 1.00 for every 1.00 at risk" in text
+    assert text.count("An earlier idea, brought back after a wait. Its result is not counted.") == 1
+
+
+def test_an_idea_that_was_put_off_says_why_and_is_dated_by_its_decision(world):
+    yesterday = TODAY - DAY
+    world.memo(yesterday, idea())
+    world.put("LOOP_STEP", f"loop:{yesterday}:judges", at(yesterday), step="judges",
+              put_off=[f"{yesterday}-SOL"])
+    text = Browser(world.store).signed_in().open().text
+    assert "Not decided yet. The day's limit for AI spending stopped its judges, so they go on " \
+        "the next morning." in text
+    world.judged(f"{yesterday}-SOL", gates=[("market", False, "Bitcoin is weak.")],
+                 when=at(TODAY, 8, 55))
+    text = Browser(world.store).signed_in().open().text
+    assert "Why it got no money, as of 12 January 2027" in text and "Not decided" not in text
+
+
+def test_a_question_that_a_judge_could_not_answer_is_shown(world):
+    """It counts like a yes, so the reject needs that reason on the page."""
+    world.memo(TODAY, idea())
+    world.judged(f"{TODAY}-SOL", questions={
+        "new_on_coinbase": False, "binance_notice": None, "removal_notice": True})
+    text = Browser(world.store).signed_in().open().text
+    assert "Not found out, which counts like a yes: Binance announced a listing" in text
+    assert "A large exchange has announced that it will remove it." in text
+    assert "less than 30 days" not in text and "Not found out, which counts like a yes: A " \
+        not in text
+
+
 def test_ai_text_is_escaped(world):
     attack = '<script>alert("x")</script><img src=x onerror=alert(1)>'
     world.forecast(market_view=attack, what_changed=attack)
@@ -1204,6 +1298,63 @@ def test_a_trade_closed_early_shows_the_condition_and_its_source(world):
     seen = Browser(world.store).signed_in().open()
     assert "https://news.example/estate" in seen.links
     assert not any(link.startswith("javascript") for link in seen.links)
+
+
+def test_an_address_that_a_browser_reads_differently_is_no_link(world):
+    """Browsers take a backslash for a slash, so this one leads to the first of the two sites."""
+    world.memo(TODAY - 3 * DAY, idea())
+    idea_id, url = f"{TODAY - 3 * DAY}-SOL", "https://evil.example\\@news.example/estate"
+    world.fill("buy", "SOL", "1000", "2", "7", at(TODAY - 3 * DAY, 9, 5), idea_id=idea_id)
+    world.forecast(open_ideas=[{"idea_id": idea_id, "broken": True, "condition": "It moved.",
+                                "fact": None, "url": url}])
+    world.fill("sell", "SOL", "1000", "1.9", "6.65", at(TODAY, 9, 5), idea_id=idea_id,
+               reason="A written condition of this idea has happened.")
+    seen = Browser(world.store).signed_in().open()
+    assert url in seen.text and not any("example" in link for link in seen.links)
+
+
+LOST = "Coinbase has had no price for SOL for 7 days, so the account counts it as lost."
+
+
+def test_an_idea_whose_coin_is_gone_is_shown_as_lost(world):
+    idea_id = f"{TODAY - 8 * DAY}-SOL"
+    world.memo(TODAY - 8 * DAY, idea("SOL"))
+    world.judged(idea_id, "fund", "fund", when=at(TODAY - 8 * DAY, 8, 55))
+    world.fill("buy", "SOL", "1000", "2", "7", at(TODAY - 8 * DAY, 9, 5), idea_id=idea_id)
+    world.fill("sell", "SOL", "1000", "0", "0", at(TODAY, 9, 5), idea_id=idea_id, reason=LOST)
+    world.hour(value="97993", ideas_gain="-2007")
+    data = world.data()
+    (closed,) = data["closed"]
+    assert (closed["price"], closed["made"]) == (0, D(-2007))
+    assert (data["money"]["ideas"], data["money"]["open_ideas"]) == (0, [])
+    text = Browser(world.store).signed_in().open().text
+    assert f"Lost SOL , today at 09:05. {LOST}" in text
+    assert f"SOL , today at 09:05, without a price. {LOST} The account lost $2,007" in \
+        text.split("Ideas closed since")[1]
+    assert ("Still being followed. With $2,000 in it, the account lost $2,007, because Coinbase "
+            "had no price for its coin any more.") in text
+    assert "at $0" not in text and "for $0" not in text and "Sold SOL" not in text
+
+
+def test_a_lost_coin_leaves_the_account_before_its_value_is_known_again(world):
+    """Two coins are gone, and only one of them for a week. The page still counts from the last
+    hour in which both had a price."""
+    ids = {coin: f"{TODAY - 9 * DAY}-{coin}" for coin in ("SOL", "UNI")}
+    for coin, idea_id in ids.items():  # 1,000 dollars each, and 3 of cost.
+        world.fill("buy", coin, "10", "100", "3", at(TODAY - 9 * DAY, 9, 5), idea_id=idea_id)
+    world.value(TODAY - 8 * DAY, prices={"SOL": "110", "UNI": "100"})
+    world.value(TODAY - 7 * DAY, value=None, prices={"UNI": "100"})
+    world.hour(TODAY - 8 * DAY, value="100094", ideas_gain="94")
+    world.hour(TODAY - DAY, value=None, ideas_gain=None)
+    world.fill("sell", "SOL", "10", "0", "0", at(TODAY, 9, 5), idea_id=ids["SOL"], reason=LOST)
+    world.hour(value=None, ideas_gain=None)
+    money = world.data()["money"]
+    assert (money["cash"], money["ideas"], money["value"]) == (D(97994), D(1000), D(98994))
+    assert money["ideas_gain"] == D(-1006)
+    # The other one follows, and now nothing is held.
+    world.fill("sell", "UNI", "10", "0", "0", at(TODAY, 9, 6), idea_id=ids["UNI"], reason=LOST)
+    money = world.data()["money"]
+    assert (money["ideas"], money["value"], money["ideas_gain"]) == (0, D(97994), D(-2006))
 
 
 def test_a_condition_that_the_reason_names_already_is_not_repeated(world):
@@ -1282,6 +1433,50 @@ def test_a_pass_still_shows_its_lean(world):
     assert "Passed" in text and "lean" in text and "71%" in text
 
 
+def test_reviews_of_other_scanners_stand_apart_and_are_named(world):
+    """All of them are "day 28, round 1" of something."""
+    world.round(TODAY - 100 * DAY)
+    world.review(TODAY - 72 * DAY, "FAIL", score=0.462)
+    world.seats(TODAY - 60 * DAY, scanner="SCANNER_V1-second")
+    world.round(TODAY - 60 * DAY, arm="plain-2")
+    world.review(TODAY - 32 * DAY, "PASS", arm="plain-2", score=0.605)
+    scanner = world.data()["experiments"][0]
+    assert [review["arm"] for review in scanner["reviews"]] == ["plain-2"]
+    assert [review["arm"] for review in scanner["earlier"]] == ["plain-1"]
+    text = Browser(world.store).signed_in().open().text
+    now, earlier = text.split("1. Can the scanner forecast?")[1].split("Earlier scanners")[:2]
+    assert "Passed." in now and "60.5%" in now and "46.2%" not in now and "failed" not in now
+    assert earlier.strip().startswith("Version 1, without lessons, day 28, round 1, ")
+    assert "46.2%" in earlier
+
+
+@pytest.mark.parametrize(("name", "result", "words"), [
+    ("scanner", "PASS", "Once 20 finished ideas have made money, you are asked about larger ideas"),
+    ("scanner", "FAIL", "New ideas get no money until another scanner takes its place"),
+    ("lessons", "PASS", "You are asked whether the scanner with lessons takes over"),
+    ("lessons", "FAIL", "There are no more lessons")])
+def test_a_result_says_what_follows_from_it(world, name, result, words):
+    arm = "plain-1" if name == "scanner" else "lessons-1"
+    world.lesson(TODAY - 60 * DAY, days=90)
+    world.round(TODAY - 60 * DAY, name, arm)
+    assert words not in Browser(world.store).signed_in().open().text
+    world.review(TODAY - 4 * DAY, result, 56, name, arm)
+    assert words in Browser(world.store).signed_in().open().text
+
+
+def test_a_last_round_without_a_pass_says_why_it_failed(world):
+    """The score can be above luck and still not enough."""
+    world.round(TODAY - 90 * DAY, number=2)
+    world.review(TODAY - 6 * DAY, "FAIL", 84, number=2, distance=1.27, limit=1.71)
+    last = "This was the last round, so not proven counts as failed."
+    assert last in Browser(world.store).signed_in().open().text
+    below = World()
+    below.seats()
+    below.round(TODAY - 60 * DAY)
+    below.review(TODAY - 4 * DAY, "FAIL", 56, distance=-0.4)
+    assert last not in Browser(below.store).signed_in().open().text
+
+
 def test_the_lessons_experiment_warns_about_luck(world):
     world.lesson(TODAY - 40 * DAY, days=60)
     world.round(TODAY - 40 * DAY)
@@ -1307,10 +1502,19 @@ def test_versions_and_rounds_tried_are_counted(world):
     world.round(TODAY - 6 * DAY, number=2)
     world.seats(TODAY - DAY, scanner="SCANNER_V1-second")
     data = world.data(versions={**VERSIONS, "scanner": "SCANNER_V1-second"})
-    assert data["tried"] == {"versions": 2, "rounds": 2}
+    assert data["tried"] == {"versions": 2, "rounds": 2, "judges": [1, 1]}
     assert data["experiments"][0]["round"] is None  # The new version starts at day zero.
     text = Browser(world.store).signed_in().open().text
     assert "2 versions" in text and "2 rounds" in text
+
+
+def test_the_versions_of_the_judges_that_were_tried_are_counted(world):
+    """A judge that is replaced until one passes can pass by luck too (design section 9)."""
+    for n in (2, 3):
+        world.seats(TODAY - DAY, judge_lead=f"JUDGE_V1-{n}")
+    assert world.data()["tried"]["judges"] == [3, 1]
+    text = Browser(world.store).signed_in().open().text
+    assert "Tried so far: 3 versions of the lead judge and 1 of the second." in text
 
 
 def test_the_judges_practice_score(world):
@@ -1348,11 +1552,42 @@ def test_every_lesson_is_marked_not_proven(world):
     assert "top third by 90-day volatility" in text and "Jumpy coins fall harder." in text
 
 
+def test_the_page_knows_which_scanner_sees_the_lessons(world):
+    def lessons():
+        text = Browser(world.store).signed_in().open().text
+        return text.split("Predictions from the weekly review.")[1]
+
+    assert "sees them" not in lessons()  # There is no lesson yet, so there is one scanner.
+    world.lesson(TODAY - 60 * DAY, days=90)
+    assert "Only one of the two scanners sees them." in lessons()
+    world.round(TODAY - 60 * DAY)
+    world.round(TODAY - 60 * DAY, "lessons", "lessons-1")
+    world.review(TODAY - 4 * DAY, "FAIL", 56, "lessons", "lessons-1")
+    assert "No scanner sees them any more: the lessons failed their test on 8 January 2027, so " \
+        "there are no weekly reviews." in lessons()
+    text = Browser(world.store).signed_in().open().text
+    done = "Both are decided, so nothing about the scanner is being tested now."
+    assert done not in text
+    world.review(TODAY - 3 * DAY, "PASS", 56)
+    text = Browser(world.store).signed_in().open().text
+    assert done in text and "LOOP_SEATS_JSON" in text
+
+
+def test_a_scanner_with_lessons_that_took_over_sees_them(world):
+    world.lesson(TODAY - 60 * DAY, days=90)
+    long_ago = NOW - 40 * DAY
+    ask_id = ask(world.store, "lessons_take_over", {"arm": "lessons-1"}, "Shall it?", long_ago)
+    world.put("LOOP_ANSWER", f"loop:ask:{ask_id}:answer", long_ago, ask_id=ask_id, yes=True)
+    text = Browser(world.store).signed_in().open().text
+    assert "The scanner in charge sees them." in text and "Only one of the two" not in text
+
+
 def test_a_gain_that_does_not_hold_is_said(world, monkeypatch):
     assert "not holding" not in Browser(world.store).signed_in().open().text
     monkeypatch.setattr(reviews, "not_holding", lambda store, day: True)
     assert world.data()["not_holding"] is True
-    assert "Gain not holding" in Browser(world.store).signed_in().open().text
+    text = Browser(world.store).signed_in().open().text
+    assert "Gain not holding" in text and "Nothing puts the old one back by itself" in text
 
 
 # --- Costs, speed and words -----------------------------------------------------------------------

@@ -6,7 +6,8 @@ So a crash loses all of it or nothing, and a second call finds the record and ch
 ``MarketDown`` passes through, before anything was written.
 
 A coin trades only at the price at the start of the hour, or at its idea's own exit or target. To
-value a holding, and for nothing else, its last close in the past 24 hours will do.
+value a holding, and for nothing else, its last close in the past 24 hours will do. An idea whose
+coin has no price for a week is closed at zero.
 """
 
 from collections import defaultdict
@@ -44,6 +45,7 @@ from catalyst_lab.loop.rules import (
     DAY_STOP_BUYING,
     IDEA_TYPES,
     LEARNING_STOP,
+    LOST_AFTER_DAYS,
     STEADY_COINS,
     STEADY_STOP,
     UNLOCK_WINDOW_DAYS,
@@ -243,10 +245,13 @@ class _Hour:
                         and self.last <= each.at + (WAIT_DAYS + 1) * DAY}
 
     def candles_needed(self) -> dict[str, datetime]:
-        """The coins that matter this hour, each with the first candle to read."""
+        """The coins that matter this hour, each with the first candle to read. With an open idea
+        Bitcoin is one of them: it tells a coin that is gone from a market that is away."""
+        opened = self.book.open_ideas()
         starts = dict.fromkeys(_coins(self.book), self.hour)
         for coin, start in [
-                *((bought.coin, bought.at) for bought in self.book.open_ideas().values()),
+                *((bought.coin, bought.at) for bought in opened.values()),
+                *([("BTC", self.hour)] if opened else []),
                 *((each.idea.coin, hour_floor(each.at))
                   for each in (*self.unfinished.values(), *self.on_hold.values()))]:
             starts[coin] = min(start, starts.get(coin, start))
@@ -260,6 +265,7 @@ class _Hour:
                                  f"hour{'s' * (missed > 1)} before this one.")
         self.followed = {idea_id: self._follow(each, self.hour)
                          for idea_id, each in self.unfinished.items()}
+        self._lost_coins()
         self._own_plans()
         self._unlock_windows()
         self._broken_conditions()
@@ -301,6 +307,32 @@ class _Hour:
         _put_fill(self.tx, fill, self.now)
 
     # --- Sales ----------------------------------------------------------------------------------
+
+    def _lost_coins(self):
+        """Close a trade whose coin has had no price for a week while Bitcoin has one now. Until
+        then the account has no value, so this also lets the ideas go on. The steady part keeps
+        its coins, whatever happens."""
+        if self.prices.now("BTC") is None:
+            return
+        for idea_id, bought in self.book.open_ideas().items():
+            if self.prices.now(bought.coin) is None \
+                    and self.hour - self._last_price(bought) >= LOST_AFTER_DAYS * DAY:
+                self._record(self.book.write_off(
+                    idea_id, self.hour, f"Coinbase has had no price for {bought.coin} for "
+                    f"{LOST_AFTER_DAYS} days, so the account counts it as lost."))
+
+    def _last_price(self, bought) -> datetime:
+        """The last hour since the purchase in which the coin had a price. Coinbase can drop a coin
+        with all its past. Then the hours that were checked still know what they saw: a price at
+        their start, or the candle of the hour before."""
+        last = [bought.at, *(bar.start for bar in self.prices.bars[bought.coin][-1:])]
+        for record in reversed(self.hours):
+            hour = datetime.fromisoformat(record["hour"])
+            if bought.coin not in record["no_price"]:
+                return max(*last, hour)
+            if bought.coin not in record["no_candle"]:
+                return max(*last, hour - HOUR)
+        return max(last)
 
     def _own_plans(self):
         """The exit, the target and the holding time. A candle that was not checked in time, after
@@ -438,8 +470,9 @@ class _Hour:
             if losing_type(results, f"type:{kind}"):
                 add_pause(self.tx, f"type:{kind}",
                           f"Its {len(results)} finished ideas lost {-fmean(results):.2f} for "
-                          "every 1.00 at risk on average, after costs. That is more than bad luck "
-                          "explains.", self.now)
+                          "every 1.00 at risk on average, after costs. It can still be bad luck: "
+                          "over time, this rule also stops about 1 in 5 types that would break "
+                          "even.", self.now)
 
     # --- New ideas ------------------------------------------------------------------------------
 

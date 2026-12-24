@@ -32,7 +32,7 @@ from catalyst_lab.loop.days import NEW_YORK, loop_day, run_time
 from catalyst_lab.loop.desk import Desk
 from catalyst_lab.loop.engine import Loop, MorningFailed, steps
 from catalyst_lab.loop.market import CoinbaseMarket, MarketDown
-from catalyst_lab.loop.page import _listed, create_loop_app
+from catalyst_lab.loop.page import create_loop_app, listed
 from catalyst_lab.loop.recheck import acceptance, recheck
 from catalyst_lab.loop.rehearsal import Rehearsal, failed_words, words
 from catalyst_lab.loop.reviews import version_approved
@@ -54,7 +54,10 @@ EVERY = 60  # Seconds between two passes.
 # after every AI call, and one call may honestly take 30 minutes.
 PATIENCE = {"hours": 15 * 60, "morning": 45 * 60}
 STOP_SECONDS = 20  # The host kills the process 30 seconds after the stop signal.
-AI_TIMEOUT = Timeout(600, connect=5)
+# Seconds. While the provider works on an answer it sends signs of life, however long that takes. So
+# five minutes without a byte mean that the connection is dead, and waiting for the rest of the
+# call's time would only use up the morning.
+AI_TIMEOUT = Timeout(5 * 60, connect=5)
 OLD_NAMES = {"MANAGED_DATABASE_URL", *JOBS_FORBIDDEN, *ALPACA_ENDPOINT_NAMES}
 BROKER_PREFIXES = ("APCA_", "ALPACA_")
 THREAD_WORDS = {"hours": "The hourly check", "morning": "The morning run"}
@@ -277,7 +280,7 @@ class Timer:
 
 
 def _done_words(names) -> str:
-    return _listed(dict.fromkeys(map(words, names)))
+    return listed(dict.fromkeys(map(words, names)))
 
 
 def _went_wrong(error) -> str:

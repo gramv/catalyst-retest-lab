@@ -120,8 +120,7 @@ def draft_problems(draft: dict, sheet: dict, coins: Collection[str]) -> list[str
     if draft.get("coin") not in list(coins):
         problems.append(f"coin must be one of those you were given: {', '.join(coins)}")
     if type(draft.get("hold_days")) is int and draft["hold_days"] > AHEAD_DAYS:
-        problems.append(f"hold_days can be {AHEAD_DAYS} at most in this memo, because the calendar "
-                        "on the sheet ends then")
+        problems.append(f"hold_days can be {AHEAD_DAYS} at most in this memo")
     problems += [*_typed_problems(draft), *_event_problems(draft, sheet),
                  *_contrary_problems(draft)]
     if not problems:  # Only a complete memo can be looked at more closely.
@@ -149,7 +148,8 @@ def _plain(name):
 
 
 def _releases(facts):
-    return {(_plain(event["label"]), event["date"]) for event in facts["calendar"]["next_14_days"]}
+    return {(_plain(event["label"]), event["date"]) for name in ("next_14_days", "after_14_days")
+            for event in facts["calendar"][name]}
 
 
 def _has_dates(sheet):
@@ -461,7 +461,7 @@ already this morning.
 
 What this memo needs. Where these rules are stricter than the parts below, they win.
 - coin is one of those you are given.
-- hold_days is {AHEAD_DAYS} at most, so that the sheet shows every release in the holding time.
+- hold_days is {AHEAD_DAYS} at most.
 - Every figure, and contrary, has a fact. url is null everywhere.
 - Use at least {LEAST_FIGURES} different figures from the columns ret1 to reading or from market. \
 More than six make a memo hard to read.
@@ -529,7 +529,7 @@ def _write(call, day, sheet, avoid, today, desk):
         raise BadAnswer([f"The sheet of {day} offers no coin for a practice memo"])
     prompt = "\n\n".join((
         f"It is the morning of {long_date(day)}, New York time. You know nothing that came later. "
-        f"The calendar on the sheet ends on {long_date(day + AHEAD_DAYS * DAY)}.",
+        f"The calendar on the sheet ends on {long_date(day + _longest(MAX_HOLD_DAYS))}.",
         f"Choose one of these coins: {', '.join(coins)}.",
         data_block({"facts": facts_data(sheet)})))
     request = SeatRequest(

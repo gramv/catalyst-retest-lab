@@ -184,7 +184,8 @@ def test_the_scanner_sees_every_fact_and_what_each_column_means():
                        "high20": 0.9321, "reading": 0.7, "days_listed": 367, "side_cost": 0.0035,
                        "unlock": {"status": "scheduled", "next_large": "2027-01-17",
                                   "share": 0.081}}},
-        calendar={"next_14_days": [{"date": "2027-01-06", "kind": "CPI", "label": "Prices"}]})
+        calendar={"next_14_days": [{"date": "2027-01-06", "kind": "CPI", "label": "Prices"}],
+                  "after_14_days": [{"date": "2027-01-20", "kind": "FOMC", "label": "Rates"}]})
     data = facts_data(facts)
     names = data["columns"].split(" | ")
     rows = {row.split(" | ")[0]: dict(zip(names, row.split(" | "), strict=True))
@@ -201,6 +202,7 @@ def test_the_scanner_sees_every_fact_and_what_each_column_means():
     assert data["market"] == {"btc_reading": "70%", "btc_reading_before": "40%",
                               "eth_reading": "60%", "btc_move_1d": "+1.00%"}
     assert data["calendar"]["next_14_days"] == ["2027-01-06 CPI: Prices"]
+    assert data["calendar"]["after_14_days"] == ["2027-01-20 FOMC: Rates"]
     assert data["frozen_at"] == "2026-12-28 07:00"
     assert facts_data(facts_sheet(DAY))["missing"] == "nothing"
 
@@ -381,6 +383,25 @@ def test_another_ideas_condition_does_not_break_this_one():
     assert check_forecast(forecast(open_ideas=answers), [IDEA, other], SHEET, NEWS)
 
 
+@pytest.mark.parametrize("condition, coins, proves", [
+    ("The network halts", ["SOL"], True), ("The network halts", ["ADA", "SOL"], True),
+    ("The network halts", [], True),  # News for the whole market.
+    ("The network halts", ["BTC"], True), ("The network halts", ["ADA"], False),
+    ("The vote on LINK, its largest user, fails", ["LINK"], True)])
+def test_a_proof_is_about_the_coin_the_market_or_a_coin_that_the_condition_names(
+        condition, coins, proves):
+    idea = {**IDEA, "breaks_if": [condition]}
+    shown = {**BROKEN, "condition": condition}
+    news = {"items": [item(coins=coins)], "dropped": 0}
+    assert (check_forecast(forecast(open_ideas=[shown]), [idea], SHEET, news) == []) == proves
+    for coin in coins:
+        by_fact = {**SHOWN, "condition": condition, "fact": f"coins.{coin}.ret1"}
+        found = check_forecast(forecast(open_ideas=[by_fact]), [idea], SHEET, NEWS)
+        assert (found == []) == (coin != "ADA")
+    by_market = {**SHOWN, "condition": condition, "fact": "market.btc_reading"}
+    assert check_forecast(forecast(open_ideas=[by_market]), [idea], SHEET, NEWS) == []
+
+
 def test_an_unknown_number_proves_nothing():
     sheet = facts_sheet(DAY, coins={"SOL": {"reading": None}})
     assert check_forecast(forecast(open_ideas=[SHOWN]), [IDEA], sheet, NEWS)
@@ -525,6 +546,13 @@ def test_a_page_that_is_not_a_web_address_backs_nothing():
 def test_an_unusable_item_is_dropped_and_counted(changes):
     got = Bench(web_reply([item(**changes), item()])).news()
     assert got == {"items": [item()], "dropped": 1}
+
+
+def test_the_news_session_knows_how_long_an_item_may_be():
+    bench = Bench(web_reply([]))
+    bench.news()
+    assert f"cut after {scan.WHAT_LENGTH} characters" in " ".join(
+        bench.seat.requests[0].system.split())
 
 
 def test_an_item_that_is_no_item_is_dropped_too():

@@ -199,6 +199,40 @@ def test_the_review_sees_the_biggest_hits_misses_and_moves_with_where_the_coin_s
     assert data["hits"]["1 day"] and all(" p1 " in line for line in data["hits"]["1 day"])
 
 
+def test_the_review_sees_how_every_third_did_and_not_only_the_extremes():
+    """A lesson is graded on whole thirds, and the furthest coins can point the other way."""
+    evidence = week(days=3)
+    evidence["grades"] = [row for row in evidence["grades"] if row["horizon"] == 7]
+    for number, row in enumerate(evidence["grades"]):
+        sheet = evidence["facts"][row["day"]]["coins"]
+        for index, coin in enumerate(COINS):
+            sheet[coin]["vol90"] = float(index)  # The last 11 are the top third.
+            above = index in (0, 1) or 5 <= index < 19  # 16 coins, with the median between.
+            row["coins"][coin] = {"right": None, "move": 0.0 if index == 19 else
+                                  0.01 if above else -0.01}
+            sheet[coin]["ret90"] = None
+        row["coins"][COINS[-1]]["move"] = 0.9  # One far coin does not make its third.
+        row["coins"][COINS[0]]["move"] = -0.02
+        if number == 2:  # Everything the other way round.
+            for each in row["coins"].values():
+                each["move"] = -each["move"]
+    bench = Bench()
+    bench.review(evidence)
+    lines = data_in(bench.prompt)["thirds"]
+    assert "vol90 top: beat on 1 of 3 mornings, lagged on 2" in lines
+    assert not any(line.startswith("ret90") for line in lines)  # No number, no third.
+    active = lesson(1, "vol90", "top", "lag")
+    days = [lesson_day_right(active, evidence["facts"][row["day"]], row)
+            for row in evidence["grades"]]
+    assert days == [True, True, False]
+
+
+def test_the_writer_of_a_lesson_knows_how_long_the_reason_may_be():
+    bench = Bench()
+    bench.review()
+    assert f"at most {WHY_LENGTH} characters" in bench.seat.requests[0].system
+
+
 def test_the_review_sees_which_side_the_scanner_leaned_to():
     """0.45 is a "beats" on a day when the scanner's middle chance is 0.40."""
     evidence = week(days=1)

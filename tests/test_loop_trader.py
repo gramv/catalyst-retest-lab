@@ -43,6 +43,7 @@ from tests.loop_kit import Clock, FakeMarket, facts_sheet
 HOUR, DAY = timedelta(hours=1), timedelta(days=1)
 LATE = timedelta(minutes=5)  # When the hourly work runs.
 MONDAY = date(2026, 12, 28)
+NEXT = MONDAY + 7 * DAY
 CENT = D("0.01")
 CLEAN = {"new_on_coinbase": False, "binance_notice": False, "removal_notice": False}
 UNKNOWN_LOSS = "Today's loss cannot be worked out, so nothing is bought."
@@ -1046,6 +1047,157 @@ def test_a_coin_that_stops_trading_is_followed_to_unknown_and_sold_when_it_can_b
     assert scene.sold().at == end + 30 * HOUR
 
 
+def vanish(market, coin, since, hours=1000):
+    """No candle of ``coin`` from the hour of ``since`` on."""
+    for hour in range(hours):
+        market.drop_hour(coin, floor(since) + hour * HOUR)
+
+
+LOST = "Coinbase has had no price for SOL for 7 days, so the account counts it as lost."
+
+
+def test_a_coin_without_a_price_for_seven_days_counts_as_lost(scene):
+    (idea,) = scene.bought()
+    vanish(scene.market, "SOL", ny(MONDAY, 13))  # Its last candle is that of 12:00.
+    got = scene.until(ny(NEXT, 11))
+    assert got["value"] is None and scene.fills("sell") == []
+    got = scene.hour(ny(NEXT, 12))
+    lost, bought = scene.sold(), scene.fills("buy")[0]
+    assert (lost.idea_id, lost.qty, lost.price, lost.cost) == (idea, bought.qty, 0, 0)
+    assert (lost.at, lost.reason) == (floor(ny(NEXT, 12)), LOST)
+    assert (D(got["value"]), D(got["ideas_gain"])) == (D("97492.5"), D("-2507.5"))
+    assert got["problems"] == [] and open_trades(scene.store) == []
+    # Its place is free, and what became of the idea is still told by its own plan.
+    assert scene.result(idea) is None
+    scene.until(ny(MONDAY + 13 * DAY, 9))
+    assert (scene.result(idea)["status"], scene.result(idea)["result"]) == ("UNKNOWN", None)
+    assert len(scene.fills()) == 2
+
+
+def test_without_any_candle_the_seven_days_count_from_the_purchase(scene):
+    scene.bought()
+    vanish(scene.market, "SOL", ny(MONDAY, 9))
+    scene.until(ny(NEXT, 8))
+    assert scene.fills("sell") == []
+    scene.hour(ny(NEXT, 9))
+    assert (scene.sold().at, scene.sold().price) == (floor(ny(NEXT, 9)), 0)
+
+
+def test_a_past_that_is_gone_does_not_make_the_seven_days_shorter(scene):
+    """On the tenth day Coinbase drops the coin with all its past. The hours that were checked
+    still know that it had a price until then."""
+    scene.bought({"hold_days": 28})
+    tenth = MONDAY + 10 * DAY
+    scene.until(ny(tenth, 13))
+    vanish(scene.market, "SOL", ny(MONDAY, 0))
+    scene.until(ny(tenth + 7 * DAY, 12))
+    assert scene.fills("sell") == []
+    scene.hour(ny(tenth + 7 * DAY, 13))
+    assert (scene.sold().at, scene.sold().reason) == (floor(ny(tenth + 7 * DAY, 13)), LOST)
+
+
+def test_a_candle_of_an_hour_without_a_price_still_counts(scene):
+    """It was traded late in the hour of 12:00, so nobody saw a price at the start. A part of its
+    past is kept only in the records of the hours."""
+    scene.bought()
+    scene.until(ny(MONDAY, 11))
+    vanish(scene.market, "SOL", ny(MONDAY, 12))
+    scene.hour(ny(MONDAY, 12))
+    scene.market.dropped.discard(("SOL", floor(ny(MONDAY, 12))))
+    scene.hour(ny(MONDAY, 13))
+    vanish(scene.market, "SOL", ny(MONDAY, 0))
+    scene.until(ny(NEXT, 11))
+    assert scene.fills("sell") == []
+    scene.hour(ny(NEXT, 12))
+    assert scene.sold().reason == LOST
+
+
+def test_one_price_starts_the_seven_days_again(scene):
+    scene.bought()
+    vanish(scene.market, "SOL", ny(MONDAY, 13))
+    friday = MONDAY + 4 * DAY
+    scene.market.dropped.discard(("SOL", floor(ny(friday, 15))))
+    scene.until(ny(friday + 7 * DAY, 14))
+    assert scene.fills("sell") == []
+    scene.hour(ny(friday + 7 * DAY, 15))
+    assert scene.sold().reason == LOST
+
+
+def test_nothing_is_lost_in_an_hour_without_a_price_for_bitcoin(scene):
+    """Then the market is away, not the coin."""
+    scene.bought()
+    vanish(scene.market, "SOL", ny(MONDAY, 13))
+    vanish(scene.market, "BTC", ny(NEXT, 10), hours=5)
+    got = scene.until(ny(NEXT, 14))
+    assert scene.fills("sell") == [] and got["no_price"] == ["SOL", "BTC"]
+    scene.hour(ny(NEXT, 15))
+    assert scene.sold().at == floor(ny(NEXT, 15))
+
+
+def test_a_coin_that_was_lost_while_nothing_ran_is_written_off_in_the_first_hour(scene):
+    scene.bought()
+    vanish(scene.market, "SOL", ny(MONDAY, 13))
+    got = scene.hour(ny(NEXT + DAY, 16))
+    assert (scene.sold().at, scene.sold().reason) == (floor(ny(NEXT + DAY, 16)), LOST)
+    assert got["problems"] == ["The hourly checks did not run for 198 hours before this one."]
+
+
+def test_a_sale_that_waits_for_a_price_ends_after_seven_days(scene):
+    scene.bought({"hold_days": 1})
+    vanish(scene.market, "SOL", ny(MONDAY, 13))
+    assert scene.until(ny(NEXT, 11))["problems"] == [
+        "SOL has no price this hour, so its sale has to wait.",
+        "There was no price for SOL in the last 24 hours, so the account cannot be valued."]
+    assert scene.hour(ny(NEXT, 12))["problems"] == [] and scene.sold().reason == LOST
+
+
+def test_the_steady_part_is_never_written_off(scene):
+    scene.judges()
+    with_steady(scene)
+    vanish(scene.market, "ETH", ny(MONDAY, 13))
+    got = scene.until(ny(NEXT + 2 * DAY, 13))
+    assert got["value"] is None and scene.fills("sell") == []
+    assert set(book(scene.store).held("steady")) == {"BTC", "ETH"}
+
+
+def test_a_lost_coin_makes_room_for_the_next_idea(scene):
+    """Three are open, with far exits, so each is small. While one has no price nothing is bought.
+    In the hour in which it counts as lost its place is taken."""
+    far = {"exit_price": "80", "hold_days": 28}
+    scene.bought({**far}, {"coin": "ADA", **far}, {"coin": "XRP", **far})
+    vanish(scene.market, "SOL", ny(MONDAY, 13))
+    scene.until(ny(NEXT, 7))
+    scene.morning(NEXT)
+    (idea,) = scene.ideas({"coin": "LTC"}, day=NEXT, at=ny(NEXT, 8, 40))
+    got = scene.until(ny(NEXT, 11))
+    assert got["value"] is None and got["waiting"] == {idea: UNKNOWN_LOSS}
+    got = scene.hour(ny(NEXT, 12))
+    assert scene.sold().reason == LOST and scene.fills()[-1].idea_id == idea
+    assert got["waiting"] == {} and D(got["value"]) > 0
+    assert limits(scene) == [] and pauses(scene.store) == {}  # 1.2% of the account was lost.
+
+
+def test_a_loss_of_a_full_place_stops_buying_by_the_ordinary_rules(scene):
+    """2.5% of the account in one hour: more than the 2% of one day, and than the 2% that the
+    ideas may lose before the owner is asked."""
+    scene.bought()
+    vanish(scene.market, "SOL", ny(MONDAY, 13))
+    scene.until(ny(NEXT, 12))
+    assert scene.sold().reason == LOST
+    # Compared with the last morning whose value is known.
+    assert limits(scene) == [(f"loop:{MONDAY}:limit:2", 2)]
+    assert set(pauses(scene.store)) == {"ideas"}
+    tuesday = NEXT + DAY
+    scene.until(ny(tuesday, 7))
+    scene.morning(tuesday)
+    (idea,) = scene.ideas({"coin": "LTC"}, day=tuesday, at=ny(tuesday, 8, 40))
+    assert "The ideas lost 2.5%" in scene.hour(ny(tuesday, 9))["waiting"][idea]
+    scene.clock.set(ny(tuesday, 9, 30))
+    scene.yes()
+    scene.hour(ny(tuesday, 10))
+    assert scene.fills()[-1].idea_id == idea
+
+
 def test_many_reasons_to_sell_in_one_hour_make_one_sale(scene):
     (idea,) = scene.bought({"hold_days": 1})
     tuesday = MONDAY + DAY
@@ -1545,6 +1697,7 @@ def test_a_type_of_idea_is_paused_after_20_losing_results(scene):
     paused = pauses(scene.store)
     assert set(paused) == {"type:event"} and "20 finished ideas" in paused["type:event"]
     assert "1.00 for every 1.00" in paused["type:event"]
+    assert "It can still be bad luck" in paused["type:event"]
     # After the owner's yes the count begins at zero.
     scene.clock.set(ny(MONDAY, 10, 30))
     scene.yes()

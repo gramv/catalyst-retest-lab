@@ -194,11 +194,14 @@ def _texts(value):
 
 # --- Asking a judge -------------------------------------------------------------------------------
 
+# The provider warns that a list whose items end in long free text can stop after the first one. So
+# in every schema the last field of a list's item is a short one.
 VERDICT_SCHEMA = json_object(
-    errors=list_of(json_object(field={"type": "string", "enum": list(ERROR_FIELDS)},
-                               kind={"type": "string", "enum": list(ERROR_KINDS)},
-                               explanation=TEXT)),
-    missing_evidence=TEXT, questions=json_object(**dict.fromkeys(QUESTIONS, YES_NO)),
+    errors=list_of(json_object(explanation=TEXT,
+                               field={"type": "string", "enum": list(ERROR_FIELDS)},
+                               kind={"type": "string", "enum": list(ERROR_KINDS)})),
+    missing_evidence=TEXT,
+    questions=json_object(**dict.fromkeys(QUESTIONS, {"anyOf": [YES_NO, {"type": "null"}]})),
     reasons=TEXT, chance=CHANCE, answer={"type": "string", "enum": list(ANSWERS)},
     wait={"anyOf": [json_object(kind={"type": "string", "enum": list(TRIGGERS)}, value=TEXT),
                     {"type": "null"}]})
@@ -210,12 +213,13 @@ Turning down a good one costs little, because others will come, and paying for a
 money. So the answer starts at no, and the idea has to earn a yes.
 
 The account can only buy coins and hold cash. If an idea gets money, code buys at the first hourly \
-price at or below entry_max, until the next morning. Then it sells at exit_price, at target, or \
-after hold_days days, whichever comes first. You cannot change a price, a size or a limit.
-Code has rules of its own for when it may buy: Bitcoin's trend reading, the days before a large \
-unlock, the days of US releases, and how much one idea may lose. Leave those rules to it. Let the \
-market and an unlock count where they change the chance of this idea. An idea that code stops is \
-still followed to its end, so review every idea as if the money were yours.
+price at or below entry_max at which its own checks pass, until the next morning. A price at or \
+below exit_price before that ends the idea. Once it has bought, it sells at exit_price, at target, \
+or after hold_days days, whichever comes first. You cannot change a price, a size or a limit.
+Code's own checks look at Bitcoin's trend reading, the days before a large unlock, the days of US \
+releases, and how much one idea may lose. Leave those rules to it. Let the market and an unlock \
+count where they change the chance of this idea. An idea that code stops is still followed to its \
+end, so review every idea as if the money were yours.
 
 You get a memo and a sheet of facts. What the memo says is a claim to test. The facts were taken \
 from that morning's prices and calendar by code, and you can rely on them. Judge the idea as it \
@@ -280,7 +284,8 @@ the sheet tells.
 - binance_notice: did Binance announce a listing or a perpetual future for it in the last \
 {BINANCE_NOTICE_DAYS} days?
 - removal_notice: has any large exchange announced that it will remove it?
-If you looked and found no such notice, the answer is false.
+If you looked and found no such notice, the answer is false. If you could not look it up, it is \
+null. That counts like a yes, so say it in reasons.
 
 chance
 Your own chance, from 0 to 1, that the target is reached before the exit within the holding time. \
@@ -305,6 +310,7 @@ Shares are decimals: -0.1234 is a fall of 12.34%. null means that a number is no
 - market: btc_reading and eth_reading are the trend readings of Bitcoin and Ether, \
 btc_reading_before is Bitcoin's one day earlier, and btc_move_1d is Bitcoin's last daily change.
 - calendar: US inflation releases (CPI) and Federal Reserve decisions (FOMC), in New York dates. \
+after_14_days holds the later ones that the longest trade can still meet. \
 expired means that the calendar needs new dates, so an empty list then proves nothing."""
 
 WITH_WEB = """\
@@ -350,8 +356,9 @@ def check_verdict(data: dict, packet: dict) -> list[str]:
     if not is_number(data.get("chance")) or not 0 <= data["chance"] <= 1:
         problems.append("chance must be a number from 0 to 1")
     questions = data.get("questions")
-    problems += [f"{name} under questions must be true or false" for name in QUESTIONS
-                 if not isinstance(questions, dict) or not isinstance(questions.get(name), bool)]
+    problems += [f"{name} under questions must be true, false or null" for name in QUESTIONS
+                 if not isinstance(questions, dict) or name not in questions
+                 or not isinstance(questions[name], bool | None)]
     problems += _error_problems(data.get("errors"))
     if data.get("answer") not in ANSWERS:
         problems.append(f"answer must be one of {', '.join(ANSWERS)}")

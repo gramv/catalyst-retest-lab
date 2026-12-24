@@ -7,12 +7,14 @@ own code to check: it can never call anything here.
 
 import hashlib
 import json
+import re
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from decimal import Decimal
 from typing import Protocol
 from urllib.parse import parse_qsl, unquote, urlencode, urlsplit
 
+from catalyst_lab.loop.rules import CALL_MINUTES
 from catalyst_lab.loop.settings import LoopSettings, SeatConfig
 
 # One version for everything a seat is told. A change to any of its instructions is a new version
@@ -20,9 +22,8 @@ from catalyst_lab.loop.settings import LoopSettings, SeatConfig
 PROMPTS = {"scanner": "SCANNER_V1", "judge_lead": "JUDGE_V1", "judge_second": "JUDGE_V1",
            "writer": "WRITER_V1"}
 ANSWER_TOKENS = 48_000  # The most one answer may use. Thinking counts too.
+LONG_ANSWER_TOKENS = 64_000  # The provider's advice for the two highest efforts.
 MAX_SEARCHES = 10  # For each reply the provider sends.
-CALL_MINUTES = 30  # Then a call is given up, with all its turns.
-NEWS_MINUTES = 15  # The forecasts wait for the news.
 # Input tokens set aside before a call. A web answer reads its pages: the trial memo of December
 # 2026 read about this much.
 INPUT_ALLOWANCE = {False: 30_000, True: 550_000}
@@ -33,6 +34,7 @@ NOT_IN_A_SCHEMA = {"minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum",
 # Parts of an address that say who sent the reader there, not which page it is.
 TRACKING = ("utm_", "fbclid", "gclid", "msclkid", "mc_cid", "mc_eid", "igshid", "ref_src")
 PAGE_FRAGMENT = ("/", "!/")  # What follows a # names the page itself if it starts like this.
+MISREAD = re.compile(r"[\\\x00-\x1f]")  # A browser can go to another site than we would read here.
 
 
 @dataclass(frozen=True)
@@ -125,7 +127,7 @@ def address(url) -> str | None:
     page can be written with http or https, with www, with a slash or a fragment at the end, and
     with tracking parts. A fragment that is a path of its own names the page: some voting sites
     keep all their proposals behind "/#/"."""
-    if not isinstance(url, str):
+    if not isinstance(url, str) or MISREAD.search(url.strip()):
         return None
     try:
         parts = urlsplit(url.strip())
@@ -139,6 +141,13 @@ def address(url) -> str | None:
     site = host.removeprefix("www.") + ("" if port in (None, 80, 443) else f":{port}")
     inner = f"#{parts.fragment.rstrip('/')}" if parts.fragment.startswith(PAGE_FRAGMENT) else ""
     return f"{site}{unquote(parts.path).rstrip('/')}?{urlencode(query)}{inner}"
+
+
+def with_room(request: SeatRequest, effort: str) -> SeatRequest:
+    """The request with enough tokens for this effort."""
+    if effort not in ("xhigh", "max"):
+        return request
+    return replace(request, max_tokens=max(request.max_tokens, LONG_ANSWER_TOKENS))
 
 
 def reserved_cost(request: SeatRequest, prices: dict[str, Decimal]) -> Decimal:

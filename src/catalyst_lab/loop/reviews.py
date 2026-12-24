@@ -130,7 +130,7 @@ def _stands(view, request, now) -> bool:
     """Is there still a reason for this request? The seat or scanner that it names may have a newer
     version by now, and the ideas may have lost what growing was asked for."""
     what, detail = request["what"], request["detail"]
-    latest = _latest(view, detail.get("seat", "scanner"))
+    latest, today = _latest(view, detail.get("seat", "scanner")), loop_day(now)
     if latest is None:
         return True
     if what == "new_version":
@@ -138,7 +138,7 @@ def _stands(view, request, now) -> bool:
     if what == "lessons_take_over":
         return detail["arm"] in _names(latest["n"])
     if what == "grow":
-        return detail["scanner"] == latest["n"] and bool(_growth_results(view, loop_day(now)))
+        return detail == _growth(view, today) and bool(_growth_results(view, today))
     return True  # A pause outlives the scanner.
 
 
@@ -262,13 +262,17 @@ def not_holding(store, day: date) -> bool:
         takeover = _takeover_day(view, new)
         if takeover is None:
             return False
-        scores = {(grade["arm"], grade["day"]): grade["score"] for grade in _grades(view)
-                  if _date(grade["day"]) <= day}
-        mornings = [str(takeover + n * DAY) for n in range(BACKGROUND_DAYS)]
-        both = [(scores[old, morning], scores[new, morning]) for morning in mornings
-                if (old, morning) in scores and (new, morning) in scores]
-        return len(both) >= HOLDING_MIN_DAYS and (
-            fmean(before for before, _ in both) > fmean(after for _, after in both))
+        before, after = _both_scores(
+            view, old, new, takeover, min(day, takeover + (BACKGROUND_DAYS - 1) * DAY))
+        return len(before) >= HOLDING_MIN_DAYS and fmean(before) > fmean(after)
+
+
+def _both_scores(view, old, new, first, last) -> tuple[list[float], list[float]]:
+    """The scores of two scanners on the mornings that are graded for both."""
+    scores = {(grade["arm"], grade["day"]): grade["score"] for grade in _grades(view)
+              if first <= _date(grade["day"]) <= last}
+    days = [day for arm, day in scores if arm == old and (new, day) in scores]
+    return [scores[old, day] for day in days], [scores[new, day] for day in days]
 
 
 # --- Rounds and reviews -------------------------------------------------------------------------
@@ -444,12 +448,20 @@ def pauses(store) -> dict[str, str]:
     has failed: that stops money for new ideas until another scanner takes its place."""
     with _view(store) as view:
         out = {scope: pause["reason"] for scope, pause in _paused(view).items()}
-        latest = view.last("LOOP_FACTS")  # No clock here: the latest morning on record is today.
-        official = arms(view, _date(latest["day"]) if latest else date.max)[:1]
+        official = arms(view, _latest_morning(view))[:1]
         if official and _final(view, "scanner", official[0].name, "FAIL"):
-            out["scanner"] = ("The scanner failed its forecasting test, so new ideas get no paper "
-                              "money until you approve a replacement. Its forecasts go on.")
+            out["scanner"] = (
+                "The scanner failed its forecasting test, so new ideas get no paper money until "
+                "you approve a replacement. Its forecasts go on. To replace it, give the scanner "
+                "another AI model or effort in LOOP_SEATS_JSON. The question for your yes then "
+                "appears on this page.")
         return out
+
+
+def _latest_morning(view) -> date:
+    """Today, for a question without a clock: the latest morning on record."""
+    latest = view.last("LOOP_FACTS")
+    return _date(latest["day"]) if latest else date.max
 
 
 def _paused(view) -> dict[str, dict]:
@@ -499,11 +511,21 @@ def judges_passed(store, versions: dict[str, str]) -> bool:
 
 
 def is_grown(store) -> bool:
-    """Did the owner say yes to larger ideas for this version of the scanner? A new version has
-    proved nothing yet, so it starts at the normal size."""
+    """Did the owner say yes to larger ideas for the scanner in charge? A new version, and one with
+    lessons that takes over, has not passed its own test yet, so it starts at the normal size."""
     with _view(store) as view:
-        seat = _latest(view, "scanner")
-        return seat is not None and approved(view, "grow", {"scanner": seat["n"]})
+        change = _growth(view, _latest_morning(view))
+        return change is not None and approved(view, "grow", change)
+
+
+def _growth(view, day) -> dict | None:
+    """The change that growing would be on ``day``: larger ideas for that day's official scanner.
+    ``arm`` is there only when it is the one with lessons."""
+    official = arms(view, day)[:1]
+    if not official:
+        return None
+    change = {"scanner": _latest(view, "scanner", day)["n"]}
+    return {**change, "arm": official[0].name} if official[0].lessons else change
 
 
 def raise_asks(store, day: date, now: datetime) -> None:
@@ -516,12 +538,15 @@ def raise_asks(store, day: date, now: datetime) -> None:
             return
         better = _final(view, "lessons", names.get("challenger"), "PASS")
         if better:
+            since = _both_scores(view, names["official"], better["arm"],
+                                 _date(better["day"]) - OUTCOME_DAYS * DAY, day)
             ask(view, "lessons_take_over", {"arm": better["arm"]},
-                _takeover_question(better, "scanner" in pauses(view), now), now)
+                _takeover_question(view, better, since, now), now)
         results = _growth_results(view, day)
         if results:
-            ask(view, "grow", {"scanner": _latest(view, "scanner", day)["n"]},
-                _grow_question(results, now), now)
+            versions = {seat["seat"]: seat["version"] for seat in view.all("LOOP_SEAT")}
+            ask(view, "grow", _growth(view, day),
+                _grow_question(results, judges_passed(view, versions), now), now)
 
 
 def _growth_results(view, day) -> list[float]:
@@ -531,15 +556,15 @@ def _growth_results(view, day) -> list[float]:
     if not official or "ideas" in _paused(view) or not _final(
             view, "scanner", official[0].name, "PASS"):
         return []
-    results = _counted_results(view, _latest(view, "scanner", day)["n"])
+    results = _counted_results(view, official[0].name)
     return results if len(results) >= GROW_MIN_IDEAS and fmean(results) > 0 else []
 
 
-def _counted_results(view, number) -> list[float]:
-    """The results of the finished ideas that this version of the scanner wrote, funded or not.
-    Another version's ideas prove nothing about this one, and an idea that was brought back
-    already has a result, from its first decision."""
-    own = {idea["idea_id"] for memo in view.all("LOOP_MEMO") if memo["arm"] in _names(number)
+def _counted_results(view, arm) -> list[float]:
+    """The results of the finished ideas that this scanner wrote, funded or not. Another scanner's
+    ideas prove nothing about this one, and an idea that was brought back already has a result,
+    from its first decision."""
+    own = {idea["idea_id"] for memo in view.all("LOOP_MEMO") if memo["arm"] == arm
            for idea in memo["ideas"] if not idea["back_again"]}
     return [followed["result"] for followed in view.all("LOOP_FOLLOWED")
             if followed["idea_id"] in own and followed["result"] is not None]
@@ -605,22 +630,33 @@ def _restart_question(scope, reason, now):
     return " ".join([stopped, reason, yes, no, _ends(now)])
 
 
-def _takeover_question(review, stopped, now):
+def _takeover_question(view, review, since, now):
     more = f"{review['score'] * 100:.1f}"
+    old, new = since  # The scores on the mornings that the test did not use.
+    known = len(old) >= HOLDING_MIN_DAYS
     return " ".join([
-        "The scanner that reads the weekly lessons passed its test against the one that does not. "
+        "The scanner that reads the weekly lessons passed its test against the one that does not, "
+        f"on {_words(_date(review['day']))}. "
         f"It was right about {more} more times in every 100, over {review['mornings']} mornings. "
         "This can also mean that the lessons only moved it toward one kind of coin. The page "
         "shows any such lean.",
+        *([f"On the {len(old)} mornings graded since then, it was right {fmean(new) * 100:.1f} "
+           f"times in every 100, and the present scanner {fmean(old) * 100:.1f} times."]
+          if known else []),
+        *(["The gain has not held since then."] if known and fmean(old) > fmean(new) else []),
         "A yes puts it in charge from the next morning. It then writes the trading memos, and its "
         "own forecasting test starts from day zero. The present scanner goes on forecasting for "
-        f"{BACKGROUND_DAYS} days, so that you can see whether the gain holds.",
+        f"{BACKGROUND_DAYS} days, and the page says so if it does better. A yes cannot be undone: "
+        "the present scanner could then only come back as a new version, from day zero.",
+        *([f"New ideas go back to {_percent(IDEA_SIZE)} of the account each, until the scanner in "
+           "charge has passed a test of its own and you say yes to larger ideas again."]
+          if is_grown(view) else []),
         *(["The present scanner failed its own test, which stopped the money for new ideas. A yes "
-           "ends that stop too."] if stopped else []),
+           "ends that stop too."] if "scanner" in pauses(view) else []),
         "A no keeps the present scanner in charge.", _ends(now)])
 
 
-def _grow_question(results, now):
+def _grow_question(results, tested, now):
     size, risk = IDEA_SIZE, IDEA_RISK
     return " ".join([
         f"The scanner passed its forecasting test, and its {len(results)} finished ideas made "
@@ -631,6 +667,9 @@ def _grow_question(results, now):
         f"{_percent(risk * GROWN_TIMES)}. With {MAX_OPEN} ideas open, that is up to "
         f"{_percent(size * GROWN_TIMES * MAX_OPEN)} of the account instead of "
         f"{_percent(size * MAX_OPEN)}.",
+        *([] if tested else [
+            "Both judges have to pass the mistake test before any idea gets paper money. That has "
+            "not happened yet, so for now a yes changes nothing."]),
         "A no keeps the present size. Skill in forecasting does not prove that the trades will "
         "go on making money.", _ends(now)])
 

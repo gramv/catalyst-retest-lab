@@ -27,7 +27,7 @@ from catalyst_lab.loop.days import (
     reference_time,
     run_time,
 )
-from catalyst_lab.loop.desk import Blocked, Desk
+from catalyst_lab.loop.desk import Blocked, Desk, last_failure
 from catalyst_lab.loop.facts import build_facts
 from catalyst_lab.loop.gates import JUDGES, GateInputs, check_gates, expected_gain
 from catalyst_lab.loop.grading import grade
@@ -106,24 +106,27 @@ class _Step:
 STEPS = (
     _Step("facts", RUN_AT, priced=True),
     _Step("value", RUN_AT, ("facts",), priced=True, account=True),
-    _Step("news", RUN_AT, ("facts",), before=REFERENCE_AT),
+    _Step("news", RUN_AT, ("facts",)),  # Too late for the forecasts it still helps the memo.
     _Step("forecast", RUN_AT, ("facts",), before=REFERENCE_AT),  # One for each scanner.
     _Step("steady", REFERENCE_AT, ("facts",), priced=True, account=True),
-    _Step("memo", PRICES_AT, ("facts",)),  # After the steady part, which must not wait for it.
-    _Step("judges", REFERENCE_AT, ("memo",)),
+    # After the steady part, which must not wait for an AI.
+    _Step("memo", PRICES_AT, ("facts",)),
+    _Step("judges", PRICES_AT, ("memo",)),
     _Step("decision", REFERENCE_AT, ("judges",), priced=True),
     _Step("prices", CANDLE_AT, late=True),
     _Step("grades", CANDLE_AT, ("prices",), late=True),
     _Step("lessons", CANDLE_AT, ("grades",)),
     _Step("weekly", CANDLE_AT, ("lessons",), weekdays=(WEEKLY_WEEKDAY,)),
-    _Step("practice", REFERENCE_AT, weekdays=PRACTICE_WEEKDAYS),
+    _Step("practice", PRICES_AT, ("steady", "memo", "judges", "decision"),
+          weekdays=PRACTICE_WEEKDAYS),
     _Step("reviews", CANDLE_AT, ("facts", "grades")),
     _Step("recheck", CANDLE_AT, ("grades",)),
     _Step("done", RUN_AT, late=True),  # Waits for all the others.
 )
 BY_NAME = {step.name: step for step in STEPS}
 OPEN = ("due", "later")
-WAITS_FOR = {"facts": "the morning sheet", "memo": "the memo", "judges": "the judges",
+WAITS_FOR = {"facts": "the morning sheet", "steady": "the steady part",
+             "memo": "the memo", "judges": "the judges", "decision": "the decision",
              "prices": "the 08:00 prices", "grades": "the grades", "lessons": "the lessons"}
 
 TOO_LATE = f"It was not finished before {REFERENCE_AT:%H:%M}."
@@ -136,6 +139,33 @@ BLOCKED = {
     "VERSION_NOT_APPROVED": "A new version of the AI for this waits for your yes.",
     "DAY_LIMIT": "Today's limit for AI spending was reached.",
     "MONTH_LIMIT": "This month's limit for AI spending was reached.",
+}
+# Why an AI call failed: every code of claude_seat.py. These are not tried again, so the owner has
+# to know what to do.
+FAILED = {
+    "KEY_REFUSED": "The AI key was refused. Check ANTHROPIC_API_KEY.",
+    "BILLING": "The AI provider wants to be paid first. Check the credit and the spending limit of "
+               "your account there.",
+    "NOT_ALLOWED": "Your AI key may not use this model. Check at the AI provider what it may use.",
+    "MODEL_NOT_FOUND": "The AI provider has no such model. Check its name in LOOP_SEATS_JSON.",
+    "OTHER_MODEL": "Another model answered than the one in LOOP_SEATS_JSON, so the answer was not "
+                   "used. Check the name there.",
+    "REQUEST_REFUSED": "The AI provider did not accept the question. Check the model and the "
+                       "effort in LOOP_SEATS_JSON, and that your account there keeps data for 30 "
+                       "days, as the newest models need. Otherwise this program has a fault.",
+    "REFUSED": "The AI refused to answer.",
+}
+# And these are, so they are only told once there is no other try or no more time.
+FAILED_AGAIN = {
+    "RATE_LIMITED": "you had reached the AI provider's limit of questions in a short time",
+    "OVERLOADED": "the AI provider was too busy",
+    "PROVIDER_DOWN": "the AI provider had a fault",
+    "NO_CONNECTION": "the connection to the AI provider failed",
+    "TIMED_OUT": "the answer took too long",
+    "CUT_SHORT": "the answer was too long and broke off",
+    "STOPPED_EARLY": "the answer stopped before its end",
+    "PAUSED_TOO_OFTEN": "the answer paused too many times",
+    "WRONG_FORMAT": "the answer did not have the form that was asked for",
 }
 # All that is known about a morning without a sheet.
 NO_SHEET = {"market": dict.fromkeys(("btc_reading_before", "btc_reading", "btc_move_1d")),
@@ -192,8 +222,8 @@ class _Day:
         return "due" if came else "later", "Something went wrong here. It is tried again."
 
     def _state(self, step, name) -> tuple[str, str]:
-        if self.get(name):
-            return "done", ""
+        if done := self.get(name):
+            return "done", done.get("note", "")
         if missed := self.get(f"missed:{name}"):
             return "missed", missed["reason"]
         if self.day.weekday() not in step.weekdays:
@@ -207,9 +237,9 @@ class _Day:
             return unwanted if unwanted and unwanted[0] != "missed" else ("not needed", WITHOUT)
         if self.over and not step.late:
             return self._unwanted(step) or ("missed", NEVER_DONE)
-        return self._today(step)
+        return self._today(step, name)
 
-    def _today(self, step) -> tuple[str, str]:
+    def _today(self, step, name) -> tuple[str, str]:
         too_late = step.before and self.now >= _clock(self.day, step.before)
         waits_for = next((need for need in step.needs if self.state(need).state in OPEN), None)
         if waits_for and too_late:
@@ -219,7 +249,7 @@ class _Day:
         if unwanted := self._unwanted(step):
             return unwanted
         if too_late:
-            return "missed", TOO_LATE
+            return "missed", _with_failure(TOO_LATE, last_failure(self.view, f"{self.day}:{name}"))
         if self.now < _clock(self.day, step.starts):
             return "later", f"It starts at {step.starts:%H:%M}."
         if waiting := self._another_first(step):
@@ -230,16 +260,31 @@ class _Day:
 
     def _another_first(self, step) -> str | None:
         """One AI call can take minutes. So the forecasts wait for the news up to a certain time,
-        and from then on the news waits for them. The memo waits for the turn of the steady part,
-        whatever comes of it."""
-        if step.name == "memo" and self.state("steady").state == "later":
-            return "It waits for the steady part."
+        and from then on the news waits for them. After 08:00 they all wait for the turn of the
+        steady part, whatever comes of it."""
+        late = self.now >= reference_time(self.day)
+        if step.name in ("memo", "judges") or step.name == "news" and late:
+            has_turn = self.state("steady").state != "later"
+            return None if has_turn else "It waits for the steady part."
         waited = self.now >= run_time(self.day) + timedelta(minutes=NEWS_WAIT_MINUTES)
-        if step.name == "forecast" and not waited and self.state("news").state in OPEN:
+        if step.name == "forecast" and not waited and self.state("news").state in OPEN \
+                and not self._last_news_try():
             return "It waits for the news."
-        if step.name == "news" and waited and any(
-                self.state(name).state in OPEN for name in self.names(BY_NAME["forecast"])):
-            return "It waits for the forecasts."
+        if step.name == "news":
+            if waited and any(self.state(name).state in OPEN
+                              for name in self.names(BY_NAME["forecast"])):
+                return "It waits for the forecasts."
+            return self._last_news_try()
+        return None
+
+    def _last_news_try(self) -> str | None:
+        """What the news says while its last try waits. An outage in the morning is often short, so
+        the design lets the news run later the same day."""
+        call = f"{self.day}:news"
+        if any(self.view.get(f"loop:ai:{each}:{AI_TRIES - 1}:failed")
+               for each in (call, f"{call}:again")):
+            return _with_failure("It is tried once more after the steady part.",
+                                 last_failure(self.view, call))
         return None
 
     # --- Steps that are not for every day -------------------------------------------------------
@@ -272,7 +317,7 @@ class _Day:
         return None
 
     def _no_decision(self):
-        return None if self.ideas() else ("not needed", "There is no idea to decide on.")
+        return None if self.to_decide() else ("not needed", "There is no idea to decide on.")
 
     def _no_lessons(self):
         return None if self.ending() else ("not needed", "No lesson ends today.")
@@ -317,7 +362,23 @@ class _Day:
         return [seat for seat in JUDGES if self.is_ready(seat)]
 
     def ideas(self) -> list[dict]:
-        return (self.get("memo") or {"ideas": []})["ideas"]
+        """The ideas for the judges: those that yesterday's limit for AI spending put off, and then
+        today's."""
+        yesterday = self.day - DAY
+        late = self.put_off(yesterday)
+        return [*(idea for idea in self._ideas_of(yesterday) if idea["idea_id"] in late),
+                *self._ideas_of(self.day)]
+
+    def _ideas_of(self, day) -> list[dict]:
+        return (self.get("memo", day) or {"ideas": []})["ideas"]
+
+    def put_off(self, day) -> list[str]:
+        """The ideas of that day that wait for their judges until the next morning."""
+        return (self.get("judges", day) or {}).get("put_off", [])
+
+    def to_decide(self) -> list[dict]:
+        late = self.put_off(self.day)
+        return [idea for idea in self.ideas() if idea["idea_id"] not in late]
 
     def reasons(self) -> list[str]:
         """Why there is a memo today. Yesterday's reasons count once more if they led nowhere."""
@@ -329,13 +390,15 @@ class _Day:
         return memo_reasons(day, self.get("facts", day) or NO_SHEET, waits, list(carried))
 
     def _memo_was_missed(self) -> bool:
-        """Did yesterday bring no memo, or one with an idea that was never decided on?"""
+        """Did yesterday bring no memo, or one with an idea that was never decided on? One that was
+        put off is judged today, so it needs no other memo."""
         yesterday = self.day - DAY
         if yesterday < self.first:
             return False
-        memo = self.get("memo", yesterday)
-        return memo is None or not all(self.view.get(f"loop:idea:{idea['idea_id']}:decision")
-                                       for idea in memo["ideas"])
+        late = self.put_off(yesterday)
+        return self.get("memo", yesterday) is None or not all(
+            idea["idea_id"] in late or self.view.get(f"loop:idea:{idea['idea_id']}:decision")
+            for idea in self._ideas_of(yesterday))
 
     def _waits_met(self, day) -> list[dict]:
         """The waits that came true on ``day``. An idea comes back only once."""
@@ -535,7 +598,7 @@ class Loop:
             finished.append(name)
         if self.store.get(f"loop:{day}:done") is None:
             self._touch(day, started_by)
-            for step in STEPS:
+            for step in _in_turn(day, self._now()):
                 for name in self._names(step, day):
                     if loop_day(self._now()) != day:
                         break
@@ -613,7 +676,8 @@ class Loop:
 
     def _each(self, parts, work):
         """Let every part have its turn, whatever becomes of the others. Then raise what went
-        wrong, and first of all what may still pass: the step is not over before that."""
+        wrong, and first of all what may still pass: the step is not over before that. The day's
+        limit for AI spending is raised only if nothing else went wrong."""
         failed = []
         for part in parts:
             try:
@@ -621,7 +685,7 @@ class Loop:
             except (Blocked, SeatError, BadAnswer) as error:
                 failed.append(error)
         if failed:
-            raise next(filter(_may_pass, failed), failed[0])
+            raise min(failed, key=lambda error: (not _may_pass(error), _at_day_limit(error)))
 
     # --- One function per step. Each returns what to record -------------------------------------
 
@@ -681,6 +745,8 @@ class Loop:
               for idea in said["ideas"] if idea["judged"])]
 
     def _judges(self, day):
+        """Ideas that the limit for AI spending leaves without a judge are judged the next morning
+        (design section 12), and not later than that."""
         with self._records(day) as records:
             left = [(idea["idea_id"], seat) for idea in records.ideas() if idea["judged"]
                     for seat in records.judges()
@@ -696,13 +762,32 @@ class Loop:
                 tx.put("LOOP_VERDICT", f"loop:idea:{idea_id}:judge:{seat}", {
                     "idea_id": idea_id, "version": self.versions[seat], **asdict(verdict)}, now)
 
-        self._each(left, ask)
+        try:
+            self._each(left, ask)
+        except Blocked as error:
+            if not _at_day_limit(error):
+                raise
+            return [_step_record(day, "judges", **self._without_judges(day, _why(error)))]
         return [_step_record(day, "judges")]
+
+    def _without_judges(self, day, why) -> dict:
+        with self._records(day) as records:
+            left = [idea["idea_id"] for idea in records.ideas() if idea["judged"] and not all(
+                records.view.get(f"loop:idea:{idea['idea_id']}:judge:{seat}")
+                for seat in records.judges())]
+        later = [idea_id for idea_id in left if idea_id.startswith(str(day))]
+        never = [idea_id for idea_id in left if idea_id not in later]
+        said = [why]
+        if later:
+            said.append(f"The judges go on tomorrow morning with: {_coins(later)}.")
+        if never:
+            said.append(f"Put off once already, so not judged any more: {_coins(never)}.")
+        return {"put_off": later, "note": " ".join(said)}
 
     def _decision(self, day):
         now = self._this_hour(day)
         with self._records(day) as records:
-            ideas = records.ideas()
+            ideas = records.to_decide()
         prices = {idea["idea_id"]: self.market.hour_open(idea["draft"]["coin"], hour_floor(now))
                   for idea in ideas if not idea["problems"]}
         with self._records(day) as records:
@@ -719,7 +804,7 @@ class Loop:
         verdicts = {seat: _verdict(record) for seat, record in said.items() if record}
         gates, gain = [], None
         if not idea["problems"]:
-            idea = to_idea(records.day, draft)
+            idea = to_idea(date.fromisoformat(idea_id[:10]), draft)
             gates = check_gates(idea, GateInputs(
                 now=hour_floor(now), price=price, facts=records.get("facts"), verdicts=verdicts,
                 judges_passed=judges_passed(records.view, self.versions),
@@ -788,7 +873,13 @@ class Loop:
     def _practice(self, day):
         with self._records(day) as records:
             judges = [(day, seat) for seat in records.judges()]
-        self._each(judges, self._practise)
+        try:
+            self._each(judges, self._practise)
+        except Blocked as error:
+            if not _at_day_limit(error):
+                raise
+            return [_step_record(day, "practice", note=(
+                f"{_why(error)} The practice memos go on on the next practice day."))]
         return [_step_record(day, "practice")]
 
     def _practise(self, day, seat):
@@ -858,9 +949,20 @@ class Loop:
 # --- Small helpers --------------------------------------------------------------------------------
 
 
-def _step_record(day, name) -> _Record:
-    """For a step whose results are records of their own, or that found nothing to write."""
-    return _Record("LOOP_STEP", f"loop:{day}:{name}", {"step": name})
+def _in_turn(day, now) -> list[_Step]:
+    """The steps in the order in which a pass takes them. From 08:00 on the news is late, and the
+    steady part does not wait for it."""
+    order = list(STEPS)
+    if now >= reference_time(day):
+        order.remove(BY_NAME["news"])
+        order.insert(order.index(BY_NAME["memo"]), BY_NAME["news"])
+    return order
+
+
+def _step_record(day, name, **more) -> _Record:
+    """For a step whose results are records of their own, or that found nothing to write. The page
+    shows its ``note``, if it has one."""
+    return _Record("LOOP_STEP", f"loop:{day}:{name}", {"step": name, **more})
 
 
 def _lesson_record(lesson, renews) -> _Record:
@@ -878,12 +980,27 @@ def _may_pass(error) -> bool:
         isinstance(error, Blocked) and error.code == "TRY_LATER"
 
 
+def _at_day_limit(error) -> bool:
+    """Did the limit stop the call? That is no failure: practice memos stop first, then trading
+    memos (design section 10), and both go on another day."""
+    return isinstance(error, Blocked) and error.code == "DAY_LIMIT"
+
+
 def _why(error) -> str:
-    if isinstance(error, Blocked):
-        return BLOCKED[error.code]
     if isinstance(error, BadAnswer):
         return "The AI's answer could not be used, even after it went back once."
-    return "The AI gave no answer, and another try would not help."
+    if isinstance(error, SeatError):
+        return _with_failure("The AI gave no answer.", error.code)
+    return _with_failure(BLOCKED[error.code], error.last)
+
+
+def _with_failure(reason, code) -> str:
+    """The same reason, with what stopped the last try of the AI call, if anything did. What only
+    the owner can change is the whole reason."""
+    if code is None or code in FAILED:
+        return FAILED.get(code, reason)
+    unknown = f"something failed that this program does not know ({code})"
+    return f"{reason} The last time, {FAILED_AGAIN.get(code, unknown)}."
 
 
 def _check_time(step, day, now):
@@ -907,6 +1024,10 @@ def _prices_are_out(now) -> bool:
 def _day_names(days) -> str:
     *some, last = [f"{weekdays.day_name[day]}s" for day in days]
     return f"{', '.join(some)} and {last}" if some else last
+
+
+def _coins(idea_ids) -> str:
+    return ", ".join(idea_id[11:] for idea_id in idea_ids)
 
 
 def _key_day(record) -> date:

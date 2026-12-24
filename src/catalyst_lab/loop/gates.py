@@ -151,13 +151,16 @@ def _unlock_problem(idea, now, unlock):
 
 def _calendar_problem(idea, inputs):
     """An approval lasts past midnight in New York, and the sheet is then still the day before's.
-    So the date of the hour counts, and also the day on which the idea was written."""
+    So the date of the hour counts, and also the day on which the idea was written, which can be
+    yesterday."""
     calendar = inputs.facts["calendar"]
     if calendar["expired"]:
         return "The economic calendar has run out."
     releases = {event["date"] for event in calendar["next_14_days"]}
     if calendar["event_today"]:
         releases.add(inputs.facts["day"])
+    if calendar["event_yesterday"]:
+        releases.add((date.fromisoformat(inputs.facts["day"]) - timedelta(days=1)).isoformat())
     if new_york_date(inputs.now).isoformat() in releases:
         return "Today is an inflation release or a Federal Reserve decision."
     if idea.day.isoformat() in releases:

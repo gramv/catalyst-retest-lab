@@ -23,16 +23,16 @@ from catalyst_lab.loop.lessons import FEATURES, PARTS, SAYS
 from catalyst_lab.loop.market import CoinbaseMarket, MarketDown
 from catalyst_lab.loop.page import (
     OUTCOME_WORDS,
-    _at_risk,
-    _change,
-    _coin,
-    _dated,
-    _dollars,
-    _listed,
-    _percent,
-    _price,
-    _step_words,
+    at_risk,
+    change,
+    coin_name,
+    dated,
+    dollars,
+    listed,
     page_data,
+    percent,
+    price_words,
+    step_words,
 )
 from catalyst_lab.loop.practice import mistakes
 from catalyst_lab.loop.recheck import recheck
@@ -292,7 +292,7 @@ class Rehearsal:
     def told(self, day: date) -> list[str]:
         """What the day brought, in plain words. Call it right after ``run``."""
         data = page_data(self.store, self.at, self.versions)
-        return [long_date(day), *(f"  {_dated(line)}" for line in (
+        return [long_date(day), *(f"  {dated(line)}" for line in (
             *_steps_told(data["steps"]),
             *(f"Went wrong from {_clock(at)} on: {what}." for what, at in self.failed.items()),
             *(f"The separate check found: {text}" for text in data["differences"]),
@@ -317,9 +317,9 @@ class Rehearsal:
             f"Complete: {sum(record['complete'] for record in done)}.",
             f"Ideas written: {len(ideas)}. Ideas bought: {len(bought)}. "
             f"Trades in all: {len(fills)}.",
-            f"The account went from {_dollars(money['start_cash'])} to "
-            f"{_dollars(money['value'], cents=True)}. The steady part: "
-            f"{_change(money['steady_gain'])}. Ideas: {_change(money['ideas_gain'])}.",
+            f"The account went from {dollars(money['start_cash'])} to "
+            f"{dollars(money['value'], cents=True)}. The steady part: "
+            f"{change(money['steady_gain'])}. Ideas: {change(money['ideas_gain'])}.",
             *(found or ["The separate check agrees with every grade, trade and result."]),
             "Prices were real. Chance picked every forecast, idea and answer, so no result here "
             "says anything about skill.",
@@ -339,7 +339,7 @@ def _due_minutes(day: date) -> Iterator[datetime]:
 
 def words(name) -> str:
     """A step's name in words. ``morning`` puts the day before the last step of an earlier day."""
-    return _step_words(name.partition(":")[2] if name[0].isdigit() else name)
+    return step_words(name.partition(":")[2] if name[0].isdigit() else name)
 
 
 def failed_words(failed: MorningFailed) -> str:
@@ -374,13 +374,13 @@ def _ideas_told(store, day):
         yield f"Ideas in the memo: {len(memo['ideas'])}. Why today: {' '.join(memo['reasons'])}"
     for made in _of_day(store.all("LOOP_DECISION"), day):
         if not made["gates"]:
-            yield (f"Idea, {_coin(made['coin'])}: it was incomplete, so it was not judged and "
+            yield (f"Idea, {coin_name(made['coin'])}: it was incomplete, so it was not judged and "
                    "does not count.")
             continue
-        said = _listed(f"{who.lower()} said {made['answers'][seat] or 'nothing'}"
+        said = listed(f"{who.lower()} said {made['answers'][seat] or 'nothing'}"
                        for seat, who in JUDGES.items())
         stopped = " ".join(gate["reason"] for gate in made["gates"] if not gate["ok"])
-        yield f"Idea, {_coin(made['coin'])}: {said}. " + (
+        yield f"Idea, {coin_name(made['coin'])}: {said}. " + (
             f"No money now. {stopped}" if stopped else "Every check passed.")
 
 
@@ -389,30 +389,32 @@ def _trades_told(store, day):
     if not trades:
         yield "Trades: none."
     for fill in trades:
-        price = Decimal(fill["price"])
-        yield (f"Trade at {_clock(datetime.fromisoformat(fill['at']))}: "
-               f"{'bought' if fill['side'] == 'buy' else 'sold'} "
-               f"{_dollars(Decimal(fill['qty']) * price)} of {_coin(fill['coin'])} at "
-               f"{_price(price)}, cost {_dollars(Decimal(fill['cost']), cents=True)}. "
+        price, at = Decimal(fill["price"]), _clock(datetime.fromisoformat(fill["at"]))
+        if not price:
+            yield f"Trade lost at {at}: {coin_name(fill['coin'])}. {fill['reason']}"
+            continue
+        yield (f"Trade at {at}: {'bought' if fill['side'] == 'buy' else 'sold'} "
+               f"{dollars(Decimal(fill['qty']) * price)} of {coin_name(fill['coin'])} at "
+               f"{price_words(price)}, cost {dollars(Decimal(fill['cost']), cents=True)}. "
                f"{fill['reason']}")
 
 
 def _results_told(store, day):
     for ended in _of_day(store.all("LOOP_FOLLOWED"), day):
-        result = "" if ended["result"] is None else f" It {_at_risk(ended['result'])}."
+        result = "" if ended["result"] is None else f" It {at_risk(ended['result'])}."
         yield (f"Result, {ended['idea_id']}: "
                f"{OUTCOME_WORDS[ended['status']]}{result}")
     for grade in _of_day(store.all("LOOP_GRADE"), day):
         right = "no price to grade it" if grade["score"] is None else \
-            f"right {_percent(grade['score'], 1)} of the time"
-        yield (f"{_step_words('forecast:' + grade['arm'])} of {grade['day']}, {grade['horizon']} "
+            f"right {percent(grade['score'], 1)} of the time"
+        yield (f"{step_words('forecast:' + grade['arm'])} of {grade['day']}, {grade['horizon']} "
                f"day{'s' if grade['horizon'] > 1 else ''}: {right}.")
 
 
 def _account_told(money) -> str:
-    today = "" if money["today"] is None else f" Since the morning: {_change(money['today'])}."
-    return (f"Account: {_dollars(money['value'], cents=True)}, with {_dollars(money['cash'])} in "
-            f"cash, {_dollars(money['steady'])} in the steady part and {_dollars(money['ideas'])} "
+    today = "" if money["today"] is None else f" Since the morning: {change(money['today'])}."
+    return (f"Account: {dollars(money['value'], cents=True)}, with {dollars(money['cash'])} in "
+            f"cash, {dollars(money['steady'])} in the steady part and {dollars(money['ideas'])} "
             f"in ideas.{today}")
 
 

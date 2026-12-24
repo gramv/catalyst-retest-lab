@@ -19,6 +19,7 @@ from catalyst_lab.loop.rules import (
     HIGH_DAYS,
     LEAST_DAYS,
     LOOKBACKS,
+    MAX_HOLD_DAYS,
     RETURNS,
     VOLATILITY_DAYS,
     VOLUME_DAYS,
@@ -127,13 +128,19 @@ def _releases(day, now, calendar):
     events = [{"date": new_york_date(at).isoformat(), "kind": kind, "label": label}
               for kind, at, label in calendar.events]
     dates = {event["date"] for event in events}
-    ahead = {(day + n * DAY).isoformat() for n in range(AHEAD_DAYS + 1)}
+
+    def between(first, last):
+        days = {(day + n * DAY).isoformat() for n in range(first, last + 1)}
+        return [event for event in events if event["date"] in days]
+
     return {
         # An approval given today can last until tomorrow's run, so tomorrow must be known too.
         "expired": calendar.expired(now) or day + DAY > calendar.covers_through,
         "event_today": day.isoformat() in dates,
         "event_yesterday": (day - DAY).isoformat() in dates,
-        "next_14_days": [event for event in events if event["date"] in ahead],  # And today.
+        "next_14_days": between(0, AHEAD_DAYS),  # And today.
+        # The others that a trade can still meet: it may be bought until tomorrow morning.
+        "after_14_days": between(AHEAD_DAYS + 1, 1 + MAX_HOLD_DAYS),
     }
 
 

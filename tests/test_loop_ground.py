@@ -174,6 +174,35 @@ def test_a_missing_seat_is_not_an_error():
     assert LoopSettings.from_env({"LOOP_DATABASE_URL": "x"}).seats == {}
 
 
+def seat(provider, **prices):
+    return {"provider": provider, "model": "m", "prices": {"input": "4", "output": "20", **prices}}
+
+
+def seats_from(**seats):
+    return LoopSettings.from_env({"LOOP_DATABASE_URL": "x",
+                                  "LOOP_SEATS_JSON": json.dumps(seats)}).seats
+
+
+def test_the_prices_of_the_cache_are_known_for_claude_and_guessed_high_for_others():
+    """Anthropic asks 1.25 times the input price for keeping something 5 minutes, and at most a
+    tenth of it for reading it again."""
+    made = seats_from(scanner=seat("claude"), judge_lead=seat("other"),
+                      judge_second=seat("claude", cache_read="0.2", cache_write="8"))
+    kept = {name: (config.prices["cache_read"], config.prices["cache_write"])
+            for name, config in made.items()}
+    assert kept == {"scanner": (D("0.4"), D("5")), "judge_lead": (D("4"), D("8")),
+                    "judge_second": (D("0.2"), D("8"))}
+
+
+def test_the_lead_judge_cannot_come_from_the_scanners_own_company():
+    """Design section 5. The second judge and the writer may."""
+    others = {"scanner": seat("claude"), "judge_second": seat("claude"), "writer": seat("claude")}
+    assert set(seats_from(**others)) == set(others)
+    assert "judge_lead" in seats_from(**others, judge_lead=seat("other"))
+    with pytest.raises(ValueError, match="judge_lead needs another company's AI"):
+        seats_from(**others, judge_lead=seat("claude"))
+
+
 @pytest.mark.parametrize("change", [
     {"LOOP_DATABASE_URL": ""}, {"LOOP_OWNER_PASSPHRASE": "too short"},
     {"LOOP_START_CASH": "-5"}, {"LOOP_START_CASH": "NaN"}, {"LOOP_SEATS_JSON": "{"},

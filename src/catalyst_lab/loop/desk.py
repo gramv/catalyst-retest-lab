@@ -10,6 +10,7 @@ from dataclasses import asdict, replace
 from datetime import date, datetime, timedelta
 from decimal import Decimal
 
+from catalyst_lab.audit import credential_matches
 from catalyst_lab.loop.rules import (
     AI_DAY_USD,
     AI_MONTH_USD,
@@ -26,6 +27,7 @@ from catalyst_lab.loop.seats import (
     data_block,
     reserved_cost,
     version_id,
+    with_room,
 )
 
 KIND = "LOOP_AI"
@@ -33,11 +35,12 @@ TEXT_KIND = "LOOP_AI_TEXT"  # Whole answers and pages, apart, so that adding up 
 
 
 class Blocked(Exception):
-    """The call was not made, and cost nothing."""
+    """The call was not made, and cost nothing. ``last`` is the code with which its last try had
+    failed, when that is why there is no other one."""
 
-    def __init__(self, code: str):
+    def __init__(self, code: str, last: str | None = None):
         super().__init__(code)
-        self.code = code
+        self.code, self.last = code, last
 
 
 def every_version(seat: str, version: str) -> bool:
@@ -68,6 +71,7 @@ class Desk:
         if not self._approved(request.seat, version):
             raise Blocked("VERSION_NOT_APPROVED")
 
+        request = with_room(request, seat.config.effort)
         reserved = reserved_cost(request, seat.config.prices)
         with self._store.transaction() as tx:
             done = _done(tx, request.call)  # Another thread may have finished it just now.
@@ -152,11 +156,19 @@ def _next_try(tx, call, at) -> int:
             return number
         failed = tx.get(_key(call, number, "failed"))
         if failed and not failed["again"]:
-            raise Blocked("NO_TRIES_LEFT")
+            break
         since = (failed or start)["_at"]
         if number < AI_TRIES and at - since < timedelta(minutes=AI_TRY_GAP_MINUTES):
             raise Blocked("TRY_LATER")
-    raise Blocked("NO_TRIES_LEFT")
+    raise Blocked("NO_TRIES_LEFT", failed and failed["code"])
+
+
+def last_failure(records, call) -> str | None:
+    """The code with which the last try of this call, or of its second round, failed."""
+    ends = [failed for each in (call, f"{call}:again") for number in range(1, AI_TRIES + 1)
+            if records.get(_key(each, number, "start"))
+            for failed in [records.get(_key(each, number, "failed"))]]
+    return ends[-1]["code"] if ends and ends[-1] else None
 
 
 def _over(spent, reserved, limit, share) -> bool:
@@ -183,9 +195,13 @@ def _spent(records, day) -> tuple[Decimal, Decimal]:
 
 
 def _storable(value):
-    """Web text can hold characters that the ledger's JSON cannot."""
+    """Web text can hold characters that the ledger's JSON cannot. And it can show a made-up key as
+    an example: the hourly audit copy refuses anything that looks like one, for good."""
     if isinstance(value, str):
-        return value.replace("\x00", "").encode("utf-8", "replace").decode()
+        text = value.replace("\x00", "").encode("utf-8", "replace").decode()
+        for _, match in list(credential_matches(text)):
+            text = text.replace(match.group(0), "[looks like a key]")
+        return text
     if isinstance(value, dict):
         return {_storable(key): _storable(inner) for key, inner in value.items()}
     if isinstance(value, list | tuple):

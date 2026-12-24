@@ -1,5 +1,6 @@
 """What a judge sees, what it may answer, and how two answers count (design sections 5, 13, 14)."""
 
+import copy
 import json
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal as D
@@ -12,6 +13,7 @@ from catalyst_lab.loop.judging import (
     ERROR_FIELDS,
     ERROR_KINDS,
     PACKET_FIELDS,
+    SYSTEM,
     TEXT_LIMIT,
     VERDICT_SCHEMA,
     answer,
@@ -23,7 +25,7 @@ from catalyst_lab.loop.judging import (
     wait_met,
 )
 from catalyst_lab.loop.lessons import FEATURES, Lesson, shown
-from catalyst_lab.loop.memo import DRAFT_SCHEMA, check_draft, to_idea
+from catalyst_lab.loop.memo import DRAFT_SCHEMA, IDEA_PARTS, check_draft, to_idea
 from catalyst_lab.loop.model import HourBar, Verdict
 from catalyst_lab.loop.rules import QUOTED_WORDS, WAIT_DAYS
 from catalyst_lab.loop.scan import BadAnswer
@@ -48,10 +50,21 @@ CLEAN = {"new_on_coinbase": False, "binance_notice": False, "removal_notice": Fa
 
 
 def packet_of(**changes):
-    return packet(to_idea(DAY, draft(**changes)), SHEET)
+    """A packet of its own: a test may change its sheet without changing the one all others read."""
+    return packet(to_idea(DAY, draft(**changes)), copy.deepcopy(SHEET))
 
 
 # --- The packet --------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(("told", "end"), [
+    (IDEA_PARTS, "tomorrow morning"), (SYSTEM, "the next morning")])
+def test_the_writers_and_the_judges_know_how_code_buys(told, end):
+    """Code waits for a price at which its own checks pass too, and not only for a low one."""
+    rule = told[told.index("ode buys at the first hourly price"):]
+    assert rule.startswith("ode buys at the first hourly price at or below ")
+    assert f"at which its own checks pass, until {end}" in rule[:140]
+    assert "A price at or below exit_price before that ends the idea." in rule[:330]
 
 
 def test_the_judge_sees_only_listed_fields():
@@ -411,6 +424,16 @@ def test_nothing_extra_in_an_error_is_kept():
 
 def verdict(told="fund", questions=CLEAN, wait=None):
     return Verdict("judge_lead", told, 0.5, (), "", questions, "", wait)
+
+
+def test_a_judge_may_say_that_it_could_not_find_out():
+    """And that is not a no, so the idea gets no money."""
+    unknown = said(questions={**CLEAN, "binance_notice": None})
+    assert fits(unknown, VERDICT_SCHEMA)
+    bench = Bench(unknown)
+    verdict = bench.ask()
+    assert verdict.questions == {**CLEAN, "binance_notice": None}
+    assert (verdict.answer, answer(verdict), bench.seat.calls) == ("fund", "reject", 1)
 
 
 @pytest.mark.parametrize("told", ["fund", "wait", "reject"])

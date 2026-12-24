@@ -60,7 +60,8 @@ class Verdict:
     chance: float
     errors: tuple[dict, ...]
     missing_evidence: str
-    questions: dict[str, bool]  # new_on_coinbase, binance_notice, removal_notice
+    # new_on_coinbase, binance_notice, removal_notice. None: it could not be looked up.
+    questions: dict[str, bool | None]
     reasons: str
     wait: dict | None  # {"kind": "at_or_below" | "at_or_above" | "date", "value": str}
 

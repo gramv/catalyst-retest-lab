@@ -12,13 +12,15 @@ import tempfile
 import threading
 import time
 from datetime import UTC, date, datetime, timedelta
-from functools import cache
+from functools import cache, partial
 from pathlib import Path
 from types import SimpleNamespace
 from uuid import uuid4
 
+import httpx2
 import psycopg
 import pytest
+from anthropic import Anthropic, Timeout
 from psycopg import sql
 
 from catalyst_lab import cli as main_cli
@@ -26,8 +28,16 @@ from catalyst_lab import localdb
 from catalyst_lab.authorization import RiskRepository
 from catalyst_lab.history_bars import HistoryBarError
 from catalyst_lab.loop import cli, engine, rehearsal
+from catalyst_lab.loop.desk import Desk, every_version
 from catalyst_lab.loop.engine import MorningFailed
-from catalyst_lab.loop.seats import PROMPTS, ScriptedSeat, version_id
+from catalyst_lab.loop.seats import (
+    PROMPTS,
+    ScriptedSeat,
+    SeatError,
+    SeatRequest,
+    reserved_cost,
+    version_id,
+)
 from catalyst_lab.loop.store import LoopStore, MemoryStore
 from catalyst_lab.loop.trader import from_record
 from catalyst_lab.managed_store import ManagedStore
@@ -194,8 +204,73 @@ def test_the_client_never_repeats_a_call_by_itself(monkeypatch):
     env = {"LOOP_DATABASE_URL": "x", "ANTHROPIC_API_KEY": KEY, "LOOP_SEATS_JSON": seats()}
     filled, versions = cli._seats(cli._settings(env), env)
     client = filled["scanner"]._client
-    assert client.max_retries == 0 and client.timeout.read == 600 and client.api_key == KEY
+    assert client.max_retries == 0 and client.api_key == KEY
+    assert (client.timeout.connect, client.timeout.read) == (5, 5 * 60)
     assert list(versions) == ["scanner"] and "test-model" not in versions["scanner"]
+
+
+@contextlib.contextmanager
+def silent_provider(sends):
+    """A provider behind a socket file: it takes a request, sends these bytes and then says nothing
+    more, with the line still open. Gives the way to it and the lines so far."""
+    lines = []
+
+    def serve(door):
+        with contextlib.suppress(OSError):  # The door is closed at the end.
+            while True:
+                line, _ = door.accept()
+                lines.append(line)
+                line.recv(100_000)
+                line.sendall(sends)
+
+    with tempfile.TemporaryDirectory(prefix="silent-") as directory, \
+            socket.socket(socket.AF_UNIX) as door:
+        door.bind(f"{directory}/door")
+        door.listen()
+        worker = threading.Thread(target=serve, args=(door,))
+        worker.start()
+        try:
+            yield httpx2.HTTPTransport(uds=f"{directory}/door"), lines
+        finally:
+            door.shutdown(socket.SHUT_RDWR)
+            worker.join(10)
+            for line in lines:
+                line.close()
+    assert not worker.is_alive()
+
+
+BEGUN = (b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\r\n"
+         b'event: ping\ndata: {"type": "ping"}\n\n')
+
+
+@pytest.mark.parametrize("sends", [b"", BEGUN], ids=["before an answer", "in the middle of one"])
+def test_a_provider_that_falls_silent_is_given_up_and_may_be_tried_again(monkeypatch, sends):
+    """A thousandth of the real time. What the call cost is not known, so all that was set aside
+    for it counts."""
+    monkeypatch.setattr(cli, "AI_TIMEOUT", Timeout(cli.AI_TIMEOUT.read / 1000, connect=5))
+    env = {"LOOP_DATABASE_URL": "x", "ANTHROPIC_API_KEY": KEY, "LOOP_SEATS_JSON": seats()}
+    day, store, clock = date(2026, 12, 28), MemoryStore(), Clock()
+    request = SeatRequest(
+        call=f"{day}:news", seat="scanner", system="-", prompt="-", web=False, max_tokens=1000,
+        schema={"type": "object", "properties": {}, "required": [],
+                "additionalProperties": False}, other_model_ok=False, prompt_version="V1")
+    with silent_provider(sends) as (way, lines):
+        monkeypatch.setattr(cli, "Anthropic", partial(
+            Anthropic, base_url="http://provider.test", http_client=httpx2.Client(transport=way)))
+        filled, _ = cli._seats(cli._settings(env), env)
+        desk = Desk(store, filled, clock.now, every_version)
+        began = time.monotonic()
+        with pytest.raises(SeatError) as given_up:
+            desk.ask(day, request, "forecast")
+        assert 0.25 < time.monotonic() - began < 5 and len(lines) == 1
+        clock.move(minutes=5)
+        with pytest.raises(SeatError):  # The second try goes out.
+            desk.ask(day, request, "forecast")
+        assert len(lines) == 2
+    reserved = reserved_cost(request, filled["scanner"].config.prices)
+    error = given_up.value
+    assert (error.code, error.again, error.cost_usd) == ("TIMED_OUT", True, reserved)
+    assert reserved > 0 and desk.spent(day) == 2 * reserved
 
 
 def test_without_a_key_a_seat_is_not_set_up():
@@ -691,6 +766,21 @@ def test_a_rehearsal_tells_what_the_hourly_check_and_the_separate_check_said():
     assert "  The separate check found: The grade of SOL is wrong." in said
     summary = "\n".join(trial.summary(LAST, LAST))
     assert "The grade of SOL is wrong." in summary and "agrees" not in summary
+
+
+def test_a_rehearsal_tells_that_a_coin_without_a_price_was_lost():
+    """Not that it was sold for nothing at a price of zero."""
+    trial = rehearsal.Rehearsal(LAST, LAST, past())
+    why = "Coinbase has had no price for SOL for 7 days, so the account counts it as lost."
+    fill = {"part": "ideas", "coin": "SOL", "qty": "20", "idea_id": f"{LAST - 9 * DAY}-SOL"}
+    for name, side, price, cost, reason in (
+            ("LTC", "buy", "90", "11.7", "The judges said yes."), ("SOL", "sell", "0", "0", why)):
+        trial.store.put("LOOP_FILL", f"loop:fill:{name}", {
+            **fill, "coin": name, "fill_id": name, "side": side, "price": price, "cost": cost,
+            "at": trial.at.isoformat(), "reason": reason}, trial.at)
+    assert [line for line in trial.told(LAST) if "Trade" in line] == [
+        "  Trade at 07:00: bought $1,800 of LTC at $90.00, cost $11.70. The judges said yes.",
+        f"  Trade lost at 07:00: SOL. {why}"]
 
 
 def test_a_step_that_keeps_going_wrong_is_told_once_in_words(monkeypatch):

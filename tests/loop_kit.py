@@ -168,7 +168,7 @@ def facts_sheet(day=date(2026, 12, 28), **changes):
         "market": {"btc_reading": 0.7, "btc_reading_before": 0.7, "eth_reading": 0.6,
                    "btc_move_1d": 0.01},
         "calendar": {"expired": False, "event_today": False, "event_yesterday": False,
-                     "next_14_days": []},
+                     "next_14_days": [], "after_14_days": []},
     }
     return _merged(sheet, changes)
 

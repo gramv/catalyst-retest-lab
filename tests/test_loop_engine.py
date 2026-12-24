@@ -2,6 +2,7 @@
 
 import json
 import random
+import re
 import tempfile
 import threading
 from collections import Counter
@@ -17,10 +18,10 @@ import pytest
 
 from catalyst_lab import localdb
 from catalyst_lab.authorization import RiskRepository
-from catalyst_lab.loop import engine
+from catalyst_lab.loop import claude_seat, engine
 from catalyst_lab.loop import store as records
 from catalyst_lab.loop.days import NEW_YORK, hour_floor, loop_day, reference_time, run_time
-from catalyst_lab.loop.desk import Desk, every_version
+from catalyst_lab.loop.desk import Blocked, Desk, every_version
 from catalyst_lab.loop.engine import Loop, MorningFailed, steps
 from catalyst_lab.loop.gates import JUDGES
 from catalyst_lab.loop.judging import ask_judge, packet
@@ -675,11 +676,11 @@ def test_a_late_start_at_noon_trades_steady_and_marks_forecasts_missed():
     scene.script.ideas[str(MONDAY)] = [{}]
     # The prices of this hour are not out yet, but those of 08:00 are.
     assert scene.tick() == ["prices", "grades", "recheck"]
-    assert scene.states()["facts"] == "later" and scene.states()["news"] == "missed"
-    assert scene.tick(ny(MONDAY, 12, 5)) == [
-        "facts", "value", "steady", "memo", "judges", "decision", "reviews", "done"]
+    assert scene.states()["facts"] == scene.states()["news"] == "later"
+    assert scene.tick(ny(MONDAY, 12, 5)) == [  # The news comes late too (design section 12).
+        "facts", "value", "steady", "news", "memo", "judges", "decision", "reviews", "done"]
     assert [fill.at for fill in scene.fills("steady")] == [ny(MONDAY, 12, 0)] * 2
-    assert scene.get("done")["missed"] == ["news", "forecast:plain-1"]
+    assert scene.get("done")["missed"] == ["forecast:plain-1"]
     assert "before 08:00" in scene.get("missed:forecast:plain-1")["reason"]
     assert scene.store.all("LOOP_FORECAST") == [] and scene.get("prices")["prices"]["SOL"] == "100"
 
@@ -688,11 +689,12 @@ def test_facts_that_come_after_eight_are_too_late_for_a_forecast(scene):
     scene.market.down = True
     scene.until(ny(MONDAY, 8, 30))
     assert scene.states()["facts"] == "due" and scene.get("facts") is None
-    assert scene.reason("news") == "There was no morning sheet before 08:00."
+    assert scene.reason("forecast:plain-1") == "There was no morning sheet before 08:00."
+    assert scene.reason("news") == "It waits for the morning sheet."
     scene.market.down = False
     scene.tick(ny(MONDAY, 8, 35))
     assert scene.get("facts") and scene.get("steady") and scene.get("memo")
-    assert scene.script.calls == [f"{MONDAY}:memo"]
+    assert scene.script.calls == [f"{MONDAY}:news", f"{MONDAY}:memo"]
 
 
 def test_an_answer_that_comes_after_the_next_seven_is_not_used(scene):
@@ -775,6 +777,38 @@ def test_the_result_of_an_idea_is_unknown_once_its_coin_has_lost_its_past(scene)
     assert scene.fills(side="sell") == []
     assert "There was no price for SOL in the last 24 hours, so the account cannot be valued." in \
         scene.store.last("LOOP_HOUR")["problems"]
+
+
+def test_a_coin_that_disappears_for_good_is_lost_after_a_week_and_buying_goes_on(scene):
+    """The account has no value while one of its coins has no price, so nothing is bought. After a
+    week the coin counts as lost. In that hour the idea that waited gets its money."""
+    after, waits = MONDAY + 7 * DAY, "Today's loss cannot be worked out, so nothing is bought."
+    scene.tested().script.ideas = {
+        str(MONDAY): [{"exit_price": "80", "hold_days": 28}], str(after): [{"coin": "LTC"}]}
+    scene.until(ny(MONDAY, 12, 30))
+    scene.market.delist("SOL")
+    scene.until(ny(after, 11, 30))
+    assert [fill.side for fill in scene.fills()] == ["buy"]
+    assert not any(scene.get("value", MONDAY + day * DAY)["value"] for day in range(1, 8))
+    assert scene.store.last("LOOP_HOUR")["waiting"] == {f"{after}-LTC": waits}
+    assert "cannot be valued" in scene.get("steady", after)["skipped"]
+
+    scene.until(ny(after, 12))
+    bought, lost, new = scene.fills()
+    assert (lost.idea_id, lost.qty, lost.price, lost.cost) == (bought.idea_id, bought.qty, 0, 0)
+    assert lost.reason == \
+        "Coinbase has had no price for SOL for 7 days, so the account counts it as lost."
+    assert (new.coin, new.side, new.at) == ("LTC", "buy", lost.at)
+    money = page_data(scene.store, scene.now, scene.versions)["money"]
+    assert money["at"] == lost.at and [idea["coin"] for idea in money["open_ideas"]] == ["LTC"]
+    assert abs(money["value"] - D(scene.store.last("LOOP_HOUR")["value"])) < D("0.01")
+
+    scene.until(ny(after + 2 * DAY, 10))
+    assert scene.get("value")["value"] and scene.get("steady")["skipped"] is None
+    assert scene.store.all("LOOP_LIMIT") == [] == scene.store.all("LOOP_PAUSE")
+    for day in range(10):
+        assert scene.get("recheck", MONDAY + day * DAY)["differences"] == [], day
+        assert scene.get("done", MONDAY + day * DAY)["complete"], day
 
 
 def test_a_day_is_touched_when_a_person_started_a_pass_on_it(scene):
@@ -1195,19 +1229,40 @@ def test_a_memo_whose_ideas_were_never_decided_is_written_again_the_next_morning
 
 
 def test_forecasts_wait_for_the_news_until_0735_and_not_longer(scene):
-    scene.script.says[f"{MONDAY}:news"] = SeatError("OVERLOADED", True)
+    def too_slow(request):
+        scene.clock.move(minutes=28)
+        raise SeatError("TIMED_OUT", True)
+
+    scene.script.says[f"{MONDAY}:news"] = too_slow
     scene.tick(ny(MONDAY, 7))
-    assert scene.states()["news"] == "due"
+    assert scene.now == ny(MONDAY, 7, 33) and scene.states()["news"] == "due"
     assert scene.reason("forecast:plain-1") == "It waits for the news."
-    scene.script.says[f"{MONDAY}:news"] = SeatError("OVERLOADED", True)
-    assert scene.tick(ny(MONDAY, 7, 9)) == []  # The next try comes five minutes after the last.
+    assert scene.tick(ny(MONDAY, 7, 34)) == []  # The next try comes five minutes after the last.
     assert scene.script.calls == [f"{MONDAY}:news"]
-    scene.tick(ny(MONDAY, 7, 34))
-    assert scene.states()["forecast:plain-1"] == "later"
     del scene.script.says[f"{MONDAY}:news"]
     assert scene.tick(ny(MONDAY, 7, 35)) == ["forecast:plain-1"]
     assert "no usable news" in scene.script.asked[-1].prompt
     assert scene.tick(ny(MONDAY, 7, 40)) == ["news"]
+
+
+def test_a_short_outage_at_seven_moves_the_news_behind_the_steady_part():
+    """Its last try waits until then. The forecasts go without it, and the day is complete."""
+    scene = Scene(ny(MONDAY, 7, 0))
+    scene.script.says[f"{MONDAY}:news"] = SeatError("OVERLOADED", True)
+    scene.tick(ny(MONDAY, 7, 5))
+    assert scene.tick(ny(MONDAY, 7, 10)) == ["forecast:plain-1"]
+    assert scene.tick(ny(MONDAY, 7, 40)) == [] and len(scene.script.calls) == 3
+    assert scene.reason("news") == ("It is tried once more after the steady part. The last time, "
+                                    "the AI provider was too busy.")
+    assert scene.tick(ny(MONDAY, 8, 1)) == []
+    scene.script.says.clear()
+    assert scene.reason("memo") == "It starts at 08:05."
+    assert scene.tick(ny(MONDAY, 8, 5)) == ["steady", "news", "memo"]
+    prompts = {request.call: request.prompt for request in scene.script.asked}
+    assert "no usable news" in prompts[f"{MONDAY}:forecast:plain-1"]
+    assert "no usable news" not in prompts[f"{MONDAY}:memo"]
+    scene.until(ny(MONDAY, 9))
+    assert scene.get("done")["complete"]
 
 
 def test_both_scanners_read_the_same_news_even_when_one_answers_later():
@@ -1243,16 +1298,75 @@ def test_from_0735_the_forecasts_go_before_the_news():
     assert scene.states()["news"] == "later"
     assert scene.tick() == ["facts", "value", "forecast:plain-1", "forecast:lessons-1"]
     assert scene.now == ny(TUESDAY, 7, 58) and scene.script.calls == calls[:2]
-    assert scene.states()["news"] == "due"
+    assert scene.states()["news"] == "due" and scene.tick(ny(TUESDAY, 7, 59)) == ["news"]
 
 
 @pytest.mark.parametrize(("trouble", "reason"), [
     ({"items": "none"}, "The AI's answer could not be used, even after it went back once."),
-    (SeatError("REFUSED", False), "The AI gave no answer, and another try would not help.")])
+    (SeatError("KEY_REFUSED", False), "The AI key was refused. Check ANTHROPIC_API_KEY."),
+    (SeatError("REFUSED", False), "The AI refused to answer.")])
 def test_a_failure_that_cannot_pass_is_missed_at_once(scene, trouble, reason):
     scene.script.says |= {f"{MONDAY}:news": trouble, f"{MONDAY}:news:again": trouble}
     assert scene.tick(ny(MONDAY, 7)) == ["facts", "value", "forecast:plain-1"]
     assert scene.get("missed:news") and scene.reason("news") == reason
+
+
+# Every code in the source of the seat, and whether another try could help.
+SEAT_CODES = {code: True for code in re.findall(
+    r'"([A-Z_]{5,})"', Path(claude_seat.__file__).read_text())} | dict.fromkeys((
+        "REFUSED", "BILLING", "KEY_REFUSED", "NOT_ALLOWED", "MODEL_NOT_FOUND", "OTHER_MODEL",
+        "REQUEST_REFUSED"), False) | {"UNEXPECTED_VALUEERROR": True}
+
+
+def test_every_code_of_the_seat_is_known_here():
+    assert len(SEAT_CODES) == 17
+    named = [*claude_seat.STOPS.values(), *claude_seat.FAILURES.values(),
+             claude_seat.NO_CONNECTION]
+    assert all(SEAT_CODES[code] is again for code, again in named)
+    said = {code: engine._why(Blocked("NO_TRIES_LEFT", code)) for code in SEAT_CODES}
+    assert len(set(said.values())) == 17
+    # An account that keeps no data gets this for the newest models, and their names are right.
+    assert "30 days" in said["REQUEST_REFUSED"]
+    for code, again in SEAT_CODES.items():
+        assert again or engine._why(SeatError(code, False)) == said[code]
+
+
+@pytest.mark.parametrize("code", SEAT_CODES)
+def test_the_page_says_why_the_ai_gave_no_answer(code):
+    """After the last try too. Never the bare code, but for a failure that nobody foresaw: its
+    name is all there is to pass on."""
+    scene, again = Scene(ny(MONDAY, 7, 0)), SEAT_CODES[code]
+    scene.script.says[f"{MONDAY}:news"] = SeatError(code, again)
+    scene.until(ny(MONDAY, 8, 5))  # The last try comes after the steady part.
+    scene.tick(ny(MONDAY, 8, 6))
+    reason = scene.reason("news")
+    told = [reason] if not again else reason.split("times and gave no answer. The last time, ")[1:]
+    assert scene.states()["news"] == "missed" and len(told) == 1 and told[0].endswith(".")
+    assert (code in reason) is code.startswith("UNEXPECTED")
+    shown = page_data(scene.store, scene.now, scene.versions)["steps"]
+    assert reason in [step["reason"] for step in shown]
+
+
+def test_a_step_that_ran_out_of_time_says_what_kept_it(scene):
+    """The forecast may take 30 minutes. After two such tries there is no time for a third."""
+    def silent(request):
+        scene.clock.move(minutes=30)
+        raise SeatError("TIMED_OUT", True)
+
+    scene.script.says[f"{MONDAY}:forecast:plain-1"] = silent
+    scene.until(ny(MONDAY, 9))
+    late = "It was not finished before 08:00."
+    assert scene.reason("forecast:plain-1") == f"{late} The last time, the answer took too long."
+    assert scene.states()["news"] == "done"
+
+
+def test_of_two_judges_the_one_that_failed_for_good_is_told(scene):
+    """It is asked again while the other one is still tried. The reason is not lost on the way."""
+    scene.tested().script.ideas[str(MONDAY)] = [{}]
+    scene.script.says |= {f"{MONDAY}-SOL:judge_lead": SeatError("KEY_REFUSED", False),
+                          f"{MONDAY}-SOL:judge_second": SeatError("OVERLOADED", True)}
+    scene.until(ny(MONDAY, 9))
+    assert scene.reason("judges") == "The AI key was refused. Check ANTHROPIC_API_KEY."
 
 
 def test_a_spending_limit_misses_the_memo_and_never_the_forecasts(scene, monkeypatch):
@@ -1261,6 +1375,82 @@ def test_a_spending_limit_misses_the_memo_and_never_the_forecasts(scene, monkeyp
     scene.until(ny(MONDAY, 9))
     assert scene.get("done")["missed"] == ["memo"]
     assert scene.reason("memo") == "Today's limit for AI spending was reached."
+
+
+def dear(answer, cost=13):
+    """The same answer, after which only forecasts may still be paid for today."""
+    return SeatReply(answer, "scripted", "scripted", (), {}, D(cost))
+
+
+def test_ideas_that_the_day_limit_left_without_a_judge_are_judged_the_next_morning():
+    """Design section 12: judges run late the same day, otherwise the next morning. The limit did
+    what it is there for, so the day is complete."""
+    scene, ada = Scene().tested(), f"{MONDAY}-ADA"
+    scene.script.ideas[str(MONDAY)] = [{}, {"coin": "ADA"}, {"coin": "LINK"}]
+    scene.script.says[f"{ada}:judge_lead"] = dear(says("fund"))
+    scene.until(ny(MONDAY, 9))
+    assert scene.idea("decision")["result"] == "fund"
+    assert scene.idea("judge:judge_lead", ada) and not scene.idea("decision", ada)
+    assert scene.states()["judges"] == scene.states()["decision"] == "done"
+    assert scene.reason("judges") == ("Today's limit for AI spending was reached. The judges go "
+                                      "on tomorrow morning with: ADA, LINK.")
+    assert scene.get("done")["complete"]
+    assert acceptance(scene.store, scene.now)["nothing_lost"]["ok"] is None
+
+    scene.until(ny(TUESDAY, 9))
+    assert scene.states()["memo"] == "not needed" and scene.get("done")["complete"]
+    assert Counter(call for call in scene.script.calls if "judge" in call) == Counter(
+        f"{MONDAY}-{coin}:{seat}" for coin in ("SOL", "ADA", "LINK") for seat in JUDGES)
+    for idea_id in (ada, f"{MONDAY}-LINK"):
+        decision = scene.idea("decision", idea_id)
+        assert decision["result"] == "fund" and decision["_at"] == ny(TUESDAY, 8)
+        assert all(gate["ok"] for gate in decision["gates"])
+    scene.until(ny(TUESDAY, 10))
+    assert [(fill.coin, fill.at) for fill in scene.fills(side="buy")] == [
+        ("SOL", ny(MONDAY, 9, 0)), ("ADA", ny(TUESDAY, 9, 0)), ("LINK", ny(TUESDAY, 9, 0))]
+    scene.until(ny(WEDNESDAY, 9))
+    assert scene.states()["judges"] == "not needed" and scene.get("recheck")["differences"] == []
+
+
+def test_an_idea_is_put_off_only_once():
+    scene, ada = Scene().tested(), f"{MONDAY}-ADA"
+    scene.script.ideas[str(MONDAY)] = [{}, {"coin": "ADA"}]
+    scene.script.says |= {f"{MONDAY}-SOL:judge_second": dear(says("fund")),
+                          f"{ada}:judge_lead": dear(says("fund"))}
+    scene.until(ny(TUESDAY, 9))
+    assert scene.idea("decision", ada)["result"] == "not_judged"
+    assert scene.idea("decision", ada)["answers"] == {"judge_lead": "fund", "judge_second": None}
+    assert scene.reason("judges") == ("Today's limit for AI spending was reached. Put off once "
+                                      "already, so not judged any more: ADA.")
+    assert scene.get("done")["complete"]
+    scene.until(ny(WEDNESDAY, 9))
+    assert scene.states()["judges"] == scene.states()["memo"] == "not needed"
+
+
+def test_a_judge_that_failed_for_good_is_not_put_off():
+    """The limit stops only the other one's second try. Tomorrow would not help the first."""
+    scene = Scene().tested()
+    scene.script.ideas[str(MONDAY)] = [{}]
+    scene.script.says |= {f"{MONDAY}-SOL:judge_lead": SeatError("OVERLOADED", True),
+                          f"{MONDAY}-SOL:judge_second": SeatError("KEY_REFUSED", False, D(13))}
+    scene.until(ny(MONDAY, 9))
+    assert scene.idea("decision")["answers"] == dict.fromkeys(JUDGES)
+    assert scene.reason("judges") == "The AI key was refused. Check ANTHROPIC_API_KEY."
+    assert scene.get("done")["missed"] == ["judges"]
+
+
+def test_practice_that_the_day_limit_stops_goes_on_another_day_and_spoils_nothing():
+    """Practice memos stop first (design section 10). That is no failure."""
+    scene = practising()
+    version = scene.versions["judge_lead"]
+    scene.script.says[f"practice:1:a:judge_lead:{version}:{TUESDAY}"] = dear(says("reject"), 10)
+    scene.until(ny(TUESDAY, 9))
+    assert scene.states()["practice"] == "done" and scene.get("done")["complete"]
+    assert scene.reason("practice") == ("Today's limit for AI spending was reached. The practice "
+                                        "memos go on on the next practice day.")
+    assert len(scene.store.all("LOOP_PRACTICE_ANSWER")) == 1
+    scene.until(ny(THURSDAY, 9))
+    assert len(scene.store.all("LOOP_PRACTICE_ANSWER")) == 4
 
 
 def test_a_new_scanner_does_nothing_until_the_owner_says_yes(scene):
@@ -1280,7 +1470,7 @@ def test_a_new_scanner_does_nothing_until_the_owner_says_yes(scene):
 
 
 def test_an_unexpected_error_is_told_at_the_end_and_stops_nothing_else(scene, monkeypatch):
-    recheck = engine.recheck
+    recheck, news = engine.recheck, engine.ask_news
     monkeypatch.setattr(engine, "recheck", lambda *args: {}["gone"])
     monkeypatch.setattr(engine, "ask_news", lambda *args: 1 / 0)
     with pytest.raises(MorningFailed, match="news: ZeroDivisionError") as failed:
@@ -1290,11 +1480,14 @@ def test_an_unexpected_error_is_told_at_the_end_and_stops_nothing_else(scene, mo
     assert scene.tick(ny(MONDAY, 7, 35)) == ["forecast:plain-1"]
     with pytest.raises(MorningFailed):
         scene.tick(ny(MONDAY, 7, 36))
-    assert scene.tick(ny(MONDAY, 8)) == ["steady", "memo"]
+    with pytest.raises(MorningFailed) as failed:  # The news is still wanted, but not waited for.
+        scene.tick(ny(MONDAY, 8))
+    assert set(failed.value.errors) == {"news"} and failed.value.finished == ["steady", "memo"]
+    monkeypatch.setattr(engine, "ask_news", news)
     with pytest.raises(MorningFailed) as failed:
         scene.tick(ny(MONDAY, 9))
     assert set(failed.value.errors) == {"recheck"}
-    assert failed.value.finished == ["prices", "grades", "reviews"]
+    assert failed.value.finished == ["news", "prices", "grades", "reviews"]
     assert scene.states()["recheck"] == "due" and scene.states()["done"] == "later"
     monkeypatch.setattr(engine, "recheck", recheck)
     assert scene.tick(ny(MONDAY, 9, 6)) == ["recheck", "done"]
@@ -1523,6 +1716,22 @@ def test_both_judges_get_the_same_pair_and_each_does_one_a_day():
     assert len(scene.store.all("LOOP_PRACTICE_ANSWER")) == 4
     scene.until(ny(THURSDAY, 9))
     assert [pair["n"] for pair in scene.store.all("LOOP_PRACTICE")] == [1, 2]
+
+
+def test_practice_comes_after_the_steady_part_the_memo_and_the_judges():
+    """It is the first thing to go when the money or the time runs out (design section 10)."""
+    scene = Scene(ny(MONDAY - 2 * DAY, 7, 0), calendar=releases(MONDAY))
+    scene.script.ideas[str(TUESDAY)] = [{}]
+
+    scene.script.says[f"{TUESDAY}:memo"] = lambda _: scene.clock.move(minutes=12) and None
+    scene.until(ny(TUESDAY, 7, 40))
+    assert scene.tick(ny(TUESDAY, 8, 0)) == [] and scene.states()["practice"] == "later"
+    scene.until(ny(TUESDAY, 10))
+    asked = [call for call in scene.script.calls if str(TUESDAY) in call and "forecast" not in call]
+    first = next(n for n, call in enumerate(asked) if call.startswith("practice:"))
+    assert asked[:first] == [f"{TUESDAY}:news", f"{TUESDAY}:memo", *(
+        f"{TUESDAY}-SOL:{seat}" for seat in JUDGES)]
+    assert scene.fills("steady")[-1].at < ny(TUESDAY, 9, 0) and scene.get("done")["complete"]
 
 
 def test_a_judge_that_is_done_for_today_does_not_go_on_while_the_other_tries_again():

@@ -8,6 +8,7 @@ the provider, model and effort of an AI seat, which are stored with each of its 
   ``{"scanner": {"provider": "claude", "model": "...", "effort": "high",
   "prices": {"input": "4", "output": "20"}}}``. Prices are dollars per million tokens;
   ``search`` is dollars per web search. A seat left out is "not set up", which is not an error.
+  The lead judge must come from another company than the scanner (design section 5).
 """
 
 import json
@@ -18,6 +19,10 @@ from decimal import Decimal, InvalidOperation
 SEATS = ("scanner", "judge_lead", "judge_second", "writer")
 EFFORTS = ("low", "medium", "high", "xhigh", "max")
 PASSPHRASE_MIN = 20
+# What reading and writing the cache costs, against the input price. Claude's list says 1.25 for
+# the 5 minutes that we ask for, and at most a tenth. For anyone else the guess is a high one.
+CACHE_PRICES = {"claude": (Decimal("0.1"), Decimal("1.25"))}
+UNKNOWN_CACHE = Decimal(1), Decimal(2)
 
 
 @dataclass(frozen=True)
@@ -79,7 +84,12 @@ def _seats(text):
         if "input" not in prices or "output" not in prices:
             raise ValueError(f"LOOP_SEATS_JSON: {name} needs input and output prices")
         amounts = {key: _money(value, f"{name} price {key}") for key, value in prices.items()}
+        read, write = CACHE_PRICES.get(str(provider), UNKNOWN_CACHE)
         seats[name] = SeatConfig(name, str(provider), str(model), effort, {
-            "cache_read": amounts["input"], "cache_write": amounts["input"] * 2,
+            "cache_read": amounts["input"] * read, "cache_write": amounts["input"] * write,
             "search": Decimal("0.01"), **amounts})
+    scanner, lead = seats.get("scanner"), seats.get("judge_lead")
+    if scanner and lead and scanner.provider == lead.provider:
+        raise ValueError("LOOP_SEATS_JSON: judge_lead needs another company's AI than scanner. "
+                         "Leave it out until there is one")
     return seats

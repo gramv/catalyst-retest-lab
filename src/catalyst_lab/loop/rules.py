@@ -49,6 +49,7 @@ BTC_GATE = 0.5
 WORTH_MULTIPLE = 2
 WAIT_DAYS = 7
 SALE_WAIT_HOURS = 24  # With no price for this long after the holding time: unknown.
+LOST_AFTER_DAYS = 7  # Without a price for this long, while Bitcoin has one: the trade is lost.
 BIG_MOVE = 0.08  # A Bitcoin day that makes the next morning a memo day.
 
 # --- Trading costs, per side (section 16) -----------------------------------------------------
@@ -83,6 +84,8 @@ AI_MONTH_USD = D("250")
 AI_SHARES = {"practice": D("0.60"), "memo": D("0.85"), "forecast": D("1")}
 AI_TRIES = 3
 AI_TRY_GAP_MINUTES = 5
+CALL_MINUTES = 30  # Then a call is given up, with all its turns.
+NEWS_MINUTES = 15  # The forecasts wait for the news.
 
 # --- Experiments (sections 7 and 15) ----------------------------------------------------------
 HORIZONS = (1, 7)  # Days a forecast looks ahead; the experiments use the longer one.

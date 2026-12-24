@@ -8,6 +8,7 @@ import time
 from contextlib import contextmanager
 from datetime import date, datetime, timedelta
 from pathlib import Path
+from statistics import fmean
 from types import SimpleNamespace
 from uuid import uuid4
 
@@ -833,6 +834,34 @@ def test_a_no_to_the_takeover_leaves_everything_as_it_was(life, verdicts):
     assert open_asks(life.store, at(life.day)) == []
 
 
+def test_the_takeover_question_says_that_there_is_no_way_back(life, verdicts):
+    life.lesson(FIRST)
+    verdicts.wanted = {"lessons:lessons-1:1:28": "PASS"}
+    life.run(29)
+    question = life.the_ask("lessons_take_over", at(after(28)))["question"]
+    assert "cannot be undone" in question and "2.5%" not in question
+    assert f"on {after(28).day} {after(28):%B %Y}" in question  # When the test was.
+    assert "since then" not in question  # One morning says nothing yet.
+
+
+@pytest.mark.parametrize("plain, lessons, held", [(0.9, 0.5, False), (0.5, 0.9, True)])
+def test_a_takeover_question_that_comes_back_says_how_both_did_since(
+        life, verdicts, plain, lessons, held):
+    life.lesson(FIRST)
+    verdicts.wanted = {"lessons:lessons-1:1:28": "PASS"}
+    life.until(after(21))  # The test on day 28 uses these mornings.
+    life.skill = {"plain-1": plain, "lessons-1": lessons}
+    life.until(after(43))  # The first question ran out unanswered.
+    question = life.the_ask("lessons_take_over", at(after(42)))["question"]
+    assert life.count("LOOP_ASK") == 2
+    both = [fmean(grade["score"] for grade in life.store.all("LOOP_GRADE")
+                  if (grade["arm"], grade["horizon"]) == (arm, 7) and grade["day"] >= str(
+                      after(21))) for arm in ("lessons-1", "plain-1")]
+    assert ("On the 15 mornings graded since then, it was right {:.1f} times in every 100, and "
+            "the present scanner {:.1f} times.").format(*(100 * each for each in both)) in question
+    assert ("The gain has not held since then." in question) is not held
+
+
 def test_a_failed_scanner_keeps_its_stop_until_the_morning_another_takes_over(life, verdicts):
     life.lesson(FIRST)
     verdicts.wanted = {"scanner:plain-1:1:56": "FAIL", "lessons:lessons-1:1:56": "PASS"}
@@ -859,6 +888,8 @@ def test_a_failed_scanner_stops_money_for_new_ideas_but_not_forecasts(life, verd
     life.run(3)
     assert life.store.get(f"loop:{after(59)}:forecast:plain-1")
     assert open_asks(life.store, at(after(59))) == []  # No restart: it needs a replacement.
+    reason = pauses(life.store)["scanner"]
+    assert "LOOP_SEATS_JSON" in reason and "The question for your yes then appears" in reason
     with pytest.raises(ValueError):
         add_pause(life.store, "scanner", "-", at(after(59)))
 
@@ -1001,10 +1032,35 @@ def test_an_idea_that_was_brought_back_counts_once(life):
     assert "20 finished ideas" in request["question"]
 
 
-def test_the_ideas_of_the_scanner_with_lessons_count_for_growing_too(life):
-    ready_to_grow(life, [0.5] * 12)
-    life.ideas([0.5] * 8, day=after(40), arm="lessons-1")
-    assert len(grow_asked(life)) == 1
+def test_the_scanner_that_took_over_earns_the_larger_size_itself(life):
+    """It has not passed its own forecasting test yet, and the ideas so far were not its own."""
+    (request,) = grow_asked(ready_to_grow(life))
+    assert record_answer(life.store, request["ask_id"], True, at(after(60)))
+    life.lesson(FIRST)
+    life.review("lessons", "lessons-1", "PASS", after(60))
+    raise_asks(life.store, after(60), at(after(60)))
+    assert "go back to 2.5%" in life.the_ask("lessons_take_over", at(after(60)))["question"]
+    life.answer("lessons_take_over", True, at(after(60)))
+    life.facts(after(60))
+    assert is_grown(life.store)  # Until the morning on which the other one starts.
+    life.facts(after(61))
+    assert not is_grown(life.store)
+    life.review("scanner", "lessons-1", "PASS", after(120))
+    assert grow_asked(life, after(120)) == []  # The 20 ideas were the other scanner's.
+    life.ideas([0.5] * 20, day=after(70), arm="lessons-1")
+    (request,) = grow_asked(life, after(120))
+    assert record_answer(life.store, request["ask_id"], True, at(after(120)))
+    assert is_grown(life.store)
+
+
+def test_the_question_about_growing_says_when_a_yes_changes_nothing_yet(life):
+    (request,) = grow_asked(ready_to_grow(life))
+    assert "Both judges have to pass the mistake test" in request["question"]
+    life.answer("grow", False, at(after(60)))
+    for seat in ("judge_lead", "judge_second"):
+        practise(life.store, seat, VERSIONS[seat])
+    (request,) = grow_asked(life, after(89))
+    assert "mistake test" not in request["question"]
 
 
 def test_growing_cannot_be_approved_once_its_reason_is_gone(life):
@@ -1296,7 +1352,7 @@ def test_a_whole_life(monkeypatch):
     life.run(10)
     assert [(arm.name, arm.role) for arm in arms(store, takeover)] == [
         ("lessons-1", "official"), ("plain-1", "background")]
-    assert is_grown(store)  # The same version of the scanner, now with lessons.
+    assert not is_grown(store)  # That was for the scanner without lessons.
 
     # The gain does not hold.
     life.skill = {"plain-1": 0.9, "lessons-1": 0.55}

@@ -242,6 +242,25 @@ def test_a_sale_needs_a_quantity_and_a_price(qty, price):
     assert book.held("steady") == {"BTC": D(100)}
 
 
+def test_an_idea_can_be_written_off_whole_and_once():
+    book, idea = Book(CASH), "2026-12-28-SOL"
+    bought = buy(book, "ideas", "SOL", D(2_500), D(30), idea_id=idea)
+    buy(book)
+    lost = book.write_off(idea, AT + HOUR, "gone")
+    assert (lost.fill_id, lost.side, lost.coin, lost.qty) == (f"{idea}:sell", "sell", "SOL",
+                                                              bought.qty)
+    assert (lost.price, lost.cost, lost.at, lost.reason) == (0, 0, AT + HOUR, "gone")
+    assert book.cash == CASH - D("2507.5") - 10_030  # Nothing comes back.
+    assert book.open_ideas() == {} and book.held("ideas") == {}
+    assert book.gain("ideas", {}, None) == D("-2507.5")
+    again = Book.from_fills(CASH, book.fills)
+    assert (again.cash, again.open_ideas()) == (book.cash, {})
+    for never_open in (idea, "2026-12-28-WIF", "2026-12-28:steady:BTC"):
+        with pytest.raises(ValueError):
+            book.write_off(never_open, AT + 2 * HOUR, "gone")
+    assert book.held("steady") == {"BTC": D(100)}
+
+
 def test_everything_can_be_sold_while_going_through_the_list():
     book = Book(CASH)
     for coin in ("SOL", "WIF"):

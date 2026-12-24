@@ -40,6 +40,7 @@ FALLBACK_BETA = "server-side-fallback-2026-07-01"
 
 TOKENS = {"input_tokens": "input", "output_tokens": "output",
           "cache_read_input_tokens": "cache_read", "cache_creation_input_tokens": "cache_write"}
+READING = {name: price for name, price in TOKENS.items() if price != "output"}
 
 # How an answer can stop, or a request fail: our code, and whether another try could help.
 STOPS = {"refusal": ("REFUSED", False), "max_tokens": ("CUT_SHORT", True),
@@ -48,6 +49,7 @@ STOPS = {"refusal": ("REFUSED", False), "max_tokens": ("CUT_SHORT", True),
 RATE_LIMITED, OVERLOADED = ("RATE_LIMITED", True), ("OVERLOADED", True)
 TIMED_OUT, NO_CONNECTION = ("TIMED_OUT", True), ("NO_CONNECTION", True)
 PROVIDER_DOWN, BILLING = ("PROVIDER_DOWN", True), ("BILLING", False)
+PAUSED_TOO_OFTEN = "PAUSED_TOO_OFTEN", True
 FAILURES = {
     "enforced_spend_limit_reached": BILLING,  # The account's own cap, sent as a rate limit.
     "rate_limit_error": RATE_LIMITED, 429: RATE_LIMITED,
@@ -71,7 +73,7 @@ class ClaudeSeat:
         self.config, self._client, self._clock = config, client, clock
 
     def ask(self, request: SeatRequest) -> SeatReply:
-        settings = self._settings(request)
+        settings, reserved = self._settings(request), reserved_cost(request, self.config.prices)
         replies, paid, ends = [], Decimal(0), self._clock() + 60 * request.minutes
         for _ in range(MAX_TURNS):
             reply, error = self._send(settings, request, ends)
@@ -85,6 +87,10 @@ class ClaudeSeat:
                 break
             if self._clock() >= ends:
                 raise SeatError(*TIMED_OUT, paid)
+            # The parts share the tokens and the money that were set aside for one answer.
+            settings["max_tokens"] = left = request.max_tokens - _usage(replies)["output_tokens"]
+            if left < 1 or paid + self._one_more(reply, left) > reserved:
+                raise SeatError(*PAUSED_TOO_OFTEN, paid)
             # The provider carries on from its own paused replies: all of them, in order, with no
             # new question. Their working files are in a container that has to be named again.
             settings["messages"].append(
@@ -92,7 +98,7 @@ class ClaudeSeat:
             if reply.container is not None:
                 settings["container"] = reply.container.id
         else:
-            raise SeatError("PAUSED_TOO_OFTEN", True, paid)
+            raise SeatError(*PAUSED_TOO_OFTEN, paid)
         if reply.stop_reason != "end_turn":
             code, again = STOPS.get(reply.stop_reason, ("STOPPED_EARLY", True))
             raise SeatError(code, again, paid)
@@ -110,7 +116,9 @@ class ClaudeSeat:
             "output_config": {"effort": self.config.effort,
                               "format": {"type": "json_schema", "schema": request.schema}}}
         if request.web:
-            settings["tools"] = WEB_TOOLS
+            # After each search the provider reads the whole answer so far again. From its cache
+            # that costs a tenth.
+            settings |= {"tools": WEB_TOOLS, "cache_control": {"type": "ephemeral"}}
         if request.other_model_ok:
             settings |= {"betas": [FALLBACK_BETA], "fallbacks": "default"}
         return settings
@@ -137,12 +145,22 @@ class ClaudeSeat:
         return None, SeatError(code, again, cost)
 
     def _cost(self, reply) -> Decimal:
+        return self._tokens(reply, TOKENS) + _searches(reply) * self.config.prices["search"]
+
+    def _one_more(self, reply, left) -> Decimal:
+        """What the part after this one may cost: every token that is left, every search, and as
+        much reading as this one did."""
+        prices = self.config.prices
+        return (self._tokens(reply, READING) + left * prices["output"] / 1_000_000
+                + MAX_SEARCHES * prices["search"])
+
+    def _tokens(self, reply, kinds) -> Decimal:
         prices, total = self.config.prices, Decimal(0)
         for model, tokens in _attempts(reply):
-            cost = sum(tokens[name] * prices[price] for name, price in TOKENS.items()) / 1_000_000
+            cost = sum(tokens[name] * prices[price] for name, price in kinds.items()) / 1_000_000
             # We only know our own model's prices. Twice as much is a careful guess for another.
             total += cost if model == self.config.model else 2 * cost
-        return total + _searches(reply) * prices["search"]
+        return total
 
 
 class _InTime(httpx2.SyncByteStream):

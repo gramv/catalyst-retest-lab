@@ -439,6 +439,14 @@ def test_a_figure_typed_straight_into_the_text_is_a_problem(name, text):
     assert only(problems(**{name: f"{kept} {text}"}), name, "[[id]]")
 
 
+def test_a_number_the_writer_worked_out_is_said_in_words():
+    """It stands neither on the sheet nor on a page, so it cannot be a figure."""
+    [said] = problems(view="They hold 3x a day's trading.")
+    assert "worked it out yourself, say it in words" in said
+    assert problems(view="They hold about three days of trading: [[sold]].", figures=[
+        *draft()["figures"]]) == []
+
+
 def test_a_figure_typed_into_the_evidence_against_or_a_label_is_a_problem():
     contrary = {**draft()["contrary"], "claim": "It fell 12% [[reading]]."}
     assert only(problems(contrary=contrary), "contrary", "12%")
@@ -475,7 +483,10 @@ def test_figures_are_filled_into_the_text():
     "My chance of success is high.", "My own honest probability is falling.",
     "I am very confident in this.", "We're sure of it.", "I\u2019m convinced.",
     "This is a high-conviction idea.", "Our forecast likes it.", "A LESSON says so.",
-    "Past lessons support it."])
+    "Past lessons support it.", "I am certain of this.", "The chance is about six in ten.",
+    "The odds are better than even.", "The probability is 60 to 40.",
+    "The writer puts the odds at two in three.",
+    "Such coins tend to do better, which was right on 5 of 7 days so far."])
 def test_the_text_says_nothing_about_the_writers_confidence_or_lessons(told):
     kept = draft()
     condition, claim = kept["breaks_if"], kept["contrary"]
@@ -498,7 +509,10 @@ def test_a_figures_value_says_nothing_about_the_writers_confidence():
 @pytest.mark.parametrize("text", [
     "The chance of a rate cut is falling.", "Consumer confidence is weak.",
     "Holders are not sure what the court will do.", "The market gives it low odds.",
-    "I am told that the estate is done.", "Low confidence among holders makes them sell."])
+    "I am told that the estate is done.", "Low confidence among holders makes them sell.",
+    "The odds are low that two funds sell at once.", "A certain fund sells each week.",
+    "The market puts the odds of a cut at two in three.", "The court was right about the sale.",
+    "The sale is right in front of the release.", "The price is right on top of its old high."])
 def test_the_confidence_of_others_is_ordinary_evidence(text):
     assert problems(view=text) == []
 
@@ -520,6 +534,14 @@ def test_a_release_inside_the_holding_time_needs_a_plan():
     assert only(problems(with_release("2026-12-28")), "event_plan")
     assert problems(with_release("2026-12-28"), event_plan=plan("2026-12-28")) == []
     assert only(problems(with_release("2026-12-29"), hold_days=1), "event_plan")
+
+
+def test_a_release_more_than_14_days_ahead_needs_a_plan_too():
+    late = {"date": "2027-01-20", "kind": "FOMC", "label": "Interest rate decision"}
+    sheet = facts_sheet(DAY, coins={"SOL": SOL}, calendar={"after_14_days": [late]})
+    assert problems(sheet) == []
+    assert only(problems(sheet, hold_days=23), "event_plan", "Interest rate", "2027-01-20")
+    assert problems(sheet, hold_days=23, event_plan=plan("2027-01-20")) == []
 
 
 def test_an_unlock_inside_the_holding_time_needs_a_plan():
