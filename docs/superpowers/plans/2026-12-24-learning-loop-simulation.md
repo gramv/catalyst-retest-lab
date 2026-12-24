@@ -150,6 +150,11 @@ class Followed:
     bought_at: datetime | None; bought_price: Decimal | None
     closed_at: datetime | None; closed_price: Decimal | None
     result: float | None # per 1.00 at risk, after costs
+@dataclass(frozen=True)
+class StepState:
+    name: str            # "facts", "forecast:plain-1", ...
+    state: str           # "done", "due", "later", "missed", "not set up" or "not needed"
+    reason: str          # plain English for the owner, empty when there is nothing to say
 ```
 
 ### Record keys (`D` is the New York date of the 07:00 run)
@@ -191,10 +196,10 @@ Every module that writes or reads a record uses these fields. Prices and dollars
 | `LOOP_PACKET` | `packet` (Task 9) |
 | `LOOP_VERDICT` | `idea_id`, `seat`, `version`, `answer`, `chance`, `errors`, `missing_evidence`, `questions`, `reasons`, `wait` |
 | `LOOP_DECISION` | `idea_id`, `coin`, `kind`, `result`: `fund`, `wait`, `reject` or `not_judged`, `answers: {seat: answer or null}`, `gates: [{"name", "ok", "reason"}]`, `expected_gain`, `steady_coin: bool` |
-| `LOOP_WAIT_MET` | `idea_id`, `day` (the loop day it was met in), `kind`, `value` |
+| `LOOP_WAIT_MET` | `idea_id`, `day` (the loop day it was met in), `waits: [{"kind", "value"}]` |
 | `LOOP_FOLLOWED` | `idea_id`, `coin`, `kind`, `status`, `bought_at`, `bought_price`, `closed_at`, `closed_price`, `result` (null when it does not count) |
 | `LOOP_FILL` | the fields of `Fill`; `part` is `steady` or `ideas`; `reason` is plain English |
-| `LOOP_HOUR` | `hour`, `problems: [text]` |
+| `LOOP_HOUR` | `hour`, `problems: [text]`, and after that hour's trades: `value`, `steady_gain`, `ideas_gain` (each `Book.gain` since the very start; text, or null when a price is missing) |
 | `LOOP_LIMIT` | `level` (2 or 3), `loss`, `at` |
 | `LOOP_LESSON` | the fields of `Lesson`, `renews: lesson_id or null` |
 | `LOOP_LESSON_END` | `lesson_id`, `day`, `result`: `renew` or `drop`, `right`, `graded` |
@@ -580,7 +585,8 @@ def test_a_replacement_starts_with_and_without_lessons_at_day_zero(): ...
 **Interfaces:**
 - Consumes: everything above.
 - Produces, `trader.py`: `run_hour(store, market, unlocks: UnlockBook, now) -> dict` (the fields of `LOOP_HOUR`), `trade_steady(store, market, day, now) -> dict` (the fields of `LOOP_STEADY`), `account(store, market, now) -> dict` (the fields of `LOOP_VALUE`), `book(store) -> Book`, `to_record(fill)`, `from_record(record)`, `open_trades(store) -> list[dict]` (what `ask_forecast` needs as `open_ideas`).
-- Produces, `engine.py`: `Loop(store, market, desk, versions, unlock_client, calendar, now, start_cash, rehearsal=False)`; `.hourly() -> bool`; `.morning(started_by: "timer" | "person") -> list[str]` (names of steps finished in this pass); `steps(store, day, now, versions) -> list[StepState(name, state: "done"|"due"|"later"|"missed"|"not set up"|"not needed", reason)]`, which reads records only, for the page.
+- Produces, `engine.py`: `Loop(store, market, desk, versions, unlock_client, calendar, now, start_cash, rehearsal=False)`; `.hourly() -> bool`; `.morning(started_by: "timer" | "person") -> list[str]` (names of steps finished in this pass); `steps(store, day, now, versions) -> list[StepState]`, which reads records only, for the page.
+- `Loop` records `LOOP_START` when the ledger has none, and raises `ValueError` when the recorded `rehearsal` differs from its own. The recorded `start_cash` counts, never a later setting.
 
 **The hour** (`.hourly()`, called every minute, does something once per hour)
 - It works on the hour `H` that contains `now`, from `HOUR_GRACE_MINUTES` past, if `H` has no `LOOP_HOUR` yet. If Coinbase is down it records nothing and is tried again the next minute.
@@ -588,13 +594,16 @@ def test_a_replacement_starts_with_and_without_lessons_at_day_zero(): ...
 - Order: (1) exits, targets and holding time of open trades; (2) sales because an unlock window opened; (3) sales because this morning's official forecast named a broken condition; (4) one-day limits; (5) the steady part's 15%; (6) the learning part's 2% and losing types; (7) new buys; (8) waits; (9) results of followed ideas.
 - An open trade is checked on the finished candles since the last recorded hour. With no gap (one candle) an exit fills at the exit price, or at the candle's open if lower, and a target at the target; if both were reached the exit counts. After a gap, a trade whose exit or target was reached in between is sold at the price at `H`. A sale because of time, an unlock, a broken condition or a limit happens at the price at `H`, and waits for the next hour if the coin has no candle.
 - A holding is valued at the price at `H`; a coin without a candle at its last close in the past 24 hours. That is for valuing only, never for a trade.
+- The 2% of the learning part and the 15% of the steady part start at the last `LOOP_HOUR` at or before `restarted_at`, or at the very start: each gain since then is the gain now minus the gain in that record. The best point of the steady part is the highest such gain in any `LOOP_HOUR` since, and the 15% is a share of the account's value in that same record. An hour whose gain is unknown is left out.
+- When both judges said "wait", the wait is met once both have come true, each within its own seven days.
+- A loss that cannot be worked out (a held coin without any price in 24 hours) means that nothing is bought that hour. It never sells anything by itself.
 - The one-day limits compare the account now with the latest `LOOP_VALUE`. A `LOOP_LIMIT` counts until a newer `LOOP_VALUE` exists. At 3% every open idea is sold, never the steady part.
 - An idea is bought at the first hour after its `LOOP_DECISION` was written (`fund`), before the next 07:00, when every gate passes with that hour's price. Best expected gain first. Its size follows the account's value at `H`; not enough cash means no buy, with the reason recorded.
 - Costs come from the coin's 30-day volume on the latest sheet. A followed idea keeps the costs of the sheet of its own day, so that its result never changes.
 - Every decided idea is followed with `follow()` from the time of its `LOOP_DECISION`, funded or not, judged or not, Bitcoin and Ether included. The result is recorded once it is final, `NEVER_BOUGHT` one hour later than `follow()` first says it.
 
 **The morning** (`.morning()`, called every minute, does whatever is due and not done)
-- `D = loop_day(now)`. If the day before has no `LOOP_DONE`, it is closed first: whatever is not done is recorded as `LOOP_MISSED`.
+- `D = loop_day(now)`. Every earlier day since `LOOP_START` without a `LOOP_DONE` is closed first, oldest first: whatever was due and is not done is recorded as `LOOP_MISSED`, then `LOOP_DONE` by the rule below. Nothing of an earlier day is done late, except grades and prices, which come from finished candles.
 - Steps in this order. A step that waits for its time or for another try does not hold up later steps, except where it says "needs".
 
 | Step | When | Rule |
@@ -604,8 +613,8 @@ def test_a_replacement_starts_with_and_without_lessons_at_day_zero(): ...
 | `news` | needs facts, before 08:00 | A failure never stops the forecasts |
 | `forecast:<arm>` | needs facts, before 08:00 | Waits for news until `NEWS_WAIT_MINUTES` past 07:00. The clock is read again just before the write: 08:00 or later means missed, never filled in |
 | `steady` | needs facts, from 08:00 | `trade_steady` |
-| `memo` | needs facts, from 08:00 | Only when `memo_reasons` gives one, or a memo day was missed the day before |
-| `judges` | needs memo | Packet, lesson check, then each judge that is set up |
+| `memo` | needs facts, from 08:00 | Only when `memo_reasons` gives one, or a memo day was missed the day before. If that day has no sheet, only its weekday is known |
+| `judges` | needs memo | Packet first, then each judge that is set up. Never one judge's answer in the other's request |
 | `decision` | needs judges | One `LOOP_DECISION` per idea. A judge that is missing, not approved or out of tries has no answer, and the idea is `not_judged` |
 | `prices` | from 09:05 | The 08:00 prices of `D`, from the finished candle |
 | `grades` | needs prices | Every forecast whose period has ended, also of earlier days |

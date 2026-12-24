@@ -81,3 +81,10 @@ class Followed:
     closed_at: datetime | None = None
     closed_price: Decimal | None = None
     result: float | None = None  # Per 1.00 at risk, after costs.
+
+
+@dataclass(frozen=True)
+class StepState:
+    name: str  # "facts", "forecast:plain-1", ...
+    state: str  # "done", "due", "later", "missed", "not set up" or "not needed"
+    reason: str  # Plain English for the owner. Empty when there is nothing to say.
